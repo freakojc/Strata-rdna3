@@ -3408,7 +3408,11 @@ bool Verifier::capture(int T, std::string& err) {
                         GetProcAddress(GetModuleHandleA("amdhip64_7.dll"), "hipKernelNameRefByPtr"));
                     const char* fn = p_hipKernelNameRefByPtr ? p_hipKernelNameRefByPtr(kp.func, nullptr) : nullptr;
 #else
+#if defined(_WIN32)
+                    const char* fn = nullptr; // ROCm 7.2 Windows lacks this optional debug symbol
+#else
                     const char* fn = hipKernelNameRefByPtr(kp.func, nullptr);
+#endif
 #endif
                     if (fn != nullptr) name = fn;
                 }
@@ -3497,7 +3501,11 @@ bool Verifier::capture(int T, std::string& err) {
             if (ty == hipGraphNodeTypeKernel) {
                 hipKernelNodeParams kp{};
                 if (hipGraphKernelNodeGetParams(nd, &kp) == hipSuccess) {
+#if defined(_WIN32)
+                    const char* fn = nullptr; // ROCm 7.2 Windows lacks this optional debug symbol
+#else
                     const char* fn = hipKernelNameRefByPtr(kp.func, cs_);
+#endif
                     name = fn ? fn : "kernel?";
                     name += " g" + std::to_string(kp.gridDim.x * kp.gridDim.y * kp.gridDim.z) + "b" + std::to_string(kp.blockDim.x * kp.blockDim.y);
                 }

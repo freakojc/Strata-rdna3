@@ -87,6 +87,20 @@ bool qsa_block_topk_cluster(const float* scores, const int32_t* steps, int64_t n
                             const QsaShapes& s, int32_t* ids, void* stream);
 /// The original kernel (256 threads, one shared histogram, keys read from memory on every radix pass), for tests and
 /// STRATA_TOPK_OLD=1: the same ids.
+#if __has_include("strata/core/geometry_selected.hpp")
+/// [claude] qsa-wmma-20261210: STRATA_QSA_SELREC=<dir> - record a prompt select batch (keys, dead, queries, steps, ids) for
+/// the standalone scorer harness.  STRATA_QSA_SELREC_MIN_ACTIVE (0), _EVERY (1: every eligible call), _MAX (16) records.
+void qsa_selrec(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
+                int64_t max_blocks, int64_t cap, const int32_t* ids, int64_t active_blocks, void* stream);
+/// [claude] qsa-wmma-20261210: the prompt selection (scores + ids) with an exact pre-filter - an fp16 one-product WMMA
+/// bound, then the production WMMA scorer's arithmetic on the candidate blocks only and block_topk_kernel's rule over
+/// them: the same ids as qsa_block_scores_tc + qsa_block_topk.  gfx1100 with STRATA_SELECT_WMMA (its arm), prompt calls of
+/// at least STRATA_QSA_PREFILTER_MIN (20480) active blocks; false (nothing launched) otherwise or with
+/// STRATA_QSA_PREFILTER=0.  `scores` [nq, max_blocks] is used as scratch (it ends holding exact scores for the candidates).
+bool qsa_block_select_prefilter(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
+                                int64_t max_blocks, int64_t cap, const QsaShapes& s, float* scores, int32_t* ids, void* stream,
+                                int64_t active_blocks);
+#endif
 void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                         const QsaShapes& s, int32_t* ids, void* stream);
 

@@ -1,3 +1,9 @@
+# GSQ-RCO V8 source release
+
+**[Windows RX 7900 XTX V8 quick start](gsq-v8/README.md) | [AMD GPU / RAM porting guide](gsq-v8/PORTING.zh-CN.md)**
+
+Below is the original Strata-rdna3 documentation.
+
 # Strata-rdna3
 
 **[Strata](https://github.com/Niko1221/Strata) tuned for AMD RDNA3 (RX 7900 XTX, gfx1100), one or two cards.**

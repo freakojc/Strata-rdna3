@@ -5236,6 +5236,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // the scores on tensor cores (3xTF32: FP32-level, not bitwise), below sm_80 the FP32 tiled kernel with STRATA_SELECT_SIMT=1;
                         // STRATA_SELECT_OLD=1: the warp kernel
                         static const bool old_sel = std::getenv("STRATA_SELECT_OLD") != nullptr;
+#if __has_include("strata/core/geometry_selected.hpp")
+                        if (old_sel || !strata::kernels::qsa_block_select_prefilter(st.idx_pooled, st.idx_dead, qi_o + (t0 - o0) * 512,
+                                                                                    steps0, nb, m.max_blocks, m.cap, s, m.sel_scores,
+                                                                                    si_o + (t0 - o0) * m.cap, m.cs, active)) {
+#endif
                         if (old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, qi_o + (t0 - o0) * 512,
                                                                              steps0, nb, m.max_blocks, s, m.sel_scores,
                                                                              m.cs, active))
@@ -5243,6 +5248,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                               m.max_blocks, s, m.sel_scores, m.cs, active);
                         strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
                                                         si_o + (t0 - o0) * m.cap, m.cs, active);
+#if __has_include("strata/core/geometry_selected.hpp")
+                        }
+                        strata::kernels::qsa_selrec(st.idx_pooled, st.idx_dead, qi_o + (t0 - o0) * 512, steps0, nb, m.max_blocks, m.cap,
+                                                    si_o + (t0 - o0) * m.cap, active, m.cs);
+#endif
                     }
                     const strata::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table)
                                                                        : core::qsa_attn_pools(st);
@@ -5377,6 +5387,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // the scores on tensor cores (3xTF32: FP32-level, not bitwise), below sm_80 the FP32 tiled kernel with STRATA_SELECT_SIMT=1;
                         // STRATA_SELECT_OLD=1: the warp kernel
                         static const bool old_sel = std::getenv("STRATA_SELECT_OLD") != nullptr;
+#if __has_include("strata/core/geometry_selected.hpp")
+                        if (old_sel || !strata::kernels::qsa_block_select_prefilter(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512,
+                                                                                    steps0, nb, m.max_blocks, m.cap, s, m.sel_scores,
+                                                                                    m.sel_ids + t0 * m.cap, m.cs, active)) {
+#endif
                         if (old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512,
                                                                              steps0, nb, m.max_blocks, s, m.sel_scores,
                                                                              m.cs, active))
@@ -5384,6 +5399,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                               m.max_blocks, s, m.sel_scores, m.cs, active);
                         strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
                                                         m.sel_ids + t0 * m.cap, m.cs, active);
+#if __has_include("strata/core/geometry_selected.hpp")
+                        }
+                        strata::kernels::qsa_selrec(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512, steps0, nb, m.max_blocks, m.cap,
+                                                    m.sel_ids + t0 * m.cap, active, m.cs);
+#endif
                     }
                     // STRATA_SEL_OVERLAP (debug, D-1's question): how much do neighbouring queries' selections share?
                     // Per tile of 16 queries: the union of their selected cells against the sum of their widths.

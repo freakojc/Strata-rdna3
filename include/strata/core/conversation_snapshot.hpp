@@ -147,6 +147,10 @@ bool conversation_snapshot_capture_bytes(const ConversationKvReuse& reuse, const
 bool conversation_snapshot_save(SavedConversation& image, const ConversationView& view, const SessionState& session,
                                 const ModelGeometry& g, const QsaState* draft, std::string& error,
                                 ConversationKvReuse reuse = {}, size_t* reused_bytes = nullptr);
+// Capture only the prefix whose recurrent state is already saved in an existing checkpoint.
+bool conversation_snapshot_save_prefix(SavedConversation& image, const ConversationCheckpoint& prefix,
+                                       const SessionState& session, const ModelGeometry& g,
+                                       const QsaState* draft, bool cvec, std::string& error);
 bool conversation_snapshot_validate(const SavedConversation& image, const SessionState& session,
                                     const ModelGeometry& g, const QsaState* draft, std::string& error);
 ConversationRestore conversation_snapshot_restore(const SavedConversation& image, SessionState& session,

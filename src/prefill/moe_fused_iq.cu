@@ -41,6 +41,8 @@
 #include "ggml-common.h"
 
 #include <algorithm>
+#include <atomic>
+#include <string>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -106,7 +108,8 @@ constexpr int T_IQ2_XXS = GGML_TYPE_IQ2_XXS, T_IQ2_XS = GGML_TYPE_IQ2_XS, T_IQ2_
               // the H epilogue write it for every path; no other format reads it)
               T_Q4_K = GGML_TYPE_Q4_K, T_Q5_K = GGML_TYPE_Q5_K, T_Q5_1 = GGML_TYPE_Q5_1, T_Q8_0 = GGML_TYPE_Q8_0,
               // [claude] q4pf: Qwen4-35B-A3B's down formats (Q5_K, Q6_K; K = n_ff 512 = two super-blocks), FP16 pair kernel only
-              T_Q6_K = GGML_TYPE_Q6_K;
+              T_Q6_K = GGML_TYPE_Q6_K, T_IQ1_M = GGML_TYPE_IQ1_M;
+static_assert(sizeof(block_iq1_m) == 56, "IQ1_M block layout");
 static_assert(sizeof(block_q6_K) == 210, "the Q6_K block this file decodes");
 static_assert(sizeof(block_iq2_xxs) == 66 && sizeof(block_iq2_xs) == 74 && sizeof(block_iq2_s) == 82 &&
               sizeof(block_iq3_xxs) == 98 && sizeof(block_iq3_s) == 110 && sizeof(block_iq4_xs) == 136 &&
@@ -116,7 +119,7 @@ static_assert(sizeof(block_iq2_xxs) == 66 && sizeof(block_iq2_xs) == 74 && sizeo
 
 // block bytes, scale per 16 values, codebook bytes in shared memory
 __host__ __device__ constexpr int block_bytes(int t) {
-    return t == T_IQ2_XXS ? 66 : t == T_IQ2_XS ? 74 : t == T_IQ2_S ? 82 : t == T_IQ3_XXS ? 98 : t == T_IQ3_S ? 110
+    return t == T_IQ1_M ? 56 : t == T_IQ2_XXS ? 66 : t == T_IQ2_XS ? 74 : t == T_IQ2_S ? 82 : t == T_IQ3_XXS ? 98 : t == T_IQ3_S ? 110
          : t == T_IQ4_XS ? 136 : t == T_Q4_K ? 144 : t == T_Q5_K ? 176 : t == T_Q5_1 ? 24 : t == T_Q8_0 ? 34
          : t == T_Q6_K ? 210 : 18;
 }
@@ -316,7 +319,17 @@ __device__ __forceinline__ uint32_t ld32a(const uint8_t* p) {
 }
 template <int T, int NW> __device__ __forceinline__ void load_unit(const uint8_t* bp, int ib, uint32_t (&w)[NW]) {
     static_assert(NW >= raw_words(T), "raw words");
-    if constexpr (T == T_IQ2_XXS) {
+    if constexpr (T == T_IQ1_M) {
+        // 4 grid indices and two packed high/shift bytes per 32 values;
+        // the fp16 base scale's nibbles are spread across 4 scale words.
+        const uint16_t s0 = ld16(bp + 48), s1 = ld16(bp + 50);
+        const uint16_t s2 = ld16(bp + 52), s3 = ld16(bp + 54);
+        w[0] = ld32(bp + 4 * ib);
+        w[1] = ld16(bp + 32 + 2 * ib);
+        const uint32_t ds = (s0 >> 12) | ((s1 >> 8) & 0xf0) |
+                            ((s2 >> 4) & 0xf00) | (s3 & 0xf000);
+        w[2] = ds | ((uint32_t)((ld16(bp + 48 + 2 * (ib / 2)) >> (6 * (ib & 1))) & 63) << 16);
+    } else if constexpr (T == T_IQ2_XXS) {
         w[0] = ld32(bp + 2 + 8 * ib); w[1] = ld32(bp + 6 + 8 * ib); w[2] = ld16(bp);
     } else if constexpr (T == T_IQ2_XS) {
         w[0] = ld32(bp + 2 + 8 * ib); w[1] = ld32(bp + 6 + 8 * ib); w[2] = ld16(bp) | ((uint32_t) bp[66 + ib] << 16);
@@ -1476,7 +1489,9 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
     constexpr int BS = block_bytes(WT);
     constexpr bool K16 = per16(WT) || WT == T_Q6_K;           // [claude] q4pf: Q6_K's scale per 16 values
     // [claude] q4pf: the formats read a super-block at a time along K (gate/up; the K-quant downs of Qwen4's packs)
-    constexpr bool SB = GU || kq_sb(WT);
+    // IQ3_S Down uses the same 256-value superblock indexing as its Gate/Up.
+    constexpr bool SB = GU || kq_sb(WT) || WT == T_IQ3_S ||
+        WT == T_IQ2_XXS || WT == T_IQ2_XS || WT == T_IQ2_S || WT == T_IQ3_XXS || WT == T_IQ1_M;
     static_assert(!SB || KD % 256 == 0, "a super-block format along K needs whole super-blocks");
     constexpr int GB = grid_bytes(WT) > 0 ? grid_bytes(WT) : 16;
     constexpr int TP = NT * kTileRows;                    // tokens of a work item
@@ -1568,6 +1583,30 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
         auto sub = [&](int s) { return SB ? 2 * (s & 3) + uj : uj; };
         auto put = [&](const uint32_t (&raw)[raw_words(WT)]) {
             if (!dec) return;
+            if constexpr (WT == T_IQ1_M) {
+                // Dedicated decoder: IQ1_M has group-local offsets, not the
+                // symmetric IQ2/3 sign representation. Use the native codebook.
+                uint32_t hw[16];
+                const float base = half_at(raw[2]);
+#pragma unroll
+                for (int l = 0; l < 4; ++l) {
+                    const uint32_t hi = (raw[1] >> (4 * l)) & 15;
+                    const uint32_t code = ((raw[0] >> (8 * l)) & 255) | ((hi & 7) << 8);
+                    const uint32_t grid = iq1s_grid_gpu[code];
+                    const float scale = base * (float)(2 * ((raw[2] >> (16 + 3 * (l / 2))) & 7) + 1);
+                    const float delta = -1.0f + ((hi & 8) ? -IQ1M_DELTA : IQ1M_DELTA);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const int a = 2 * j, b = a + 1;
+                        const int qa = (grid >> (8 * (a & 3) + 4 * (a >> 2))) & 15;
+                        const int qb = (grid >> (8 * (b & 3) + 4 * (b >> 2))) & 15;
+                        hw[4 * l + j] = nh_pack(scale * (qa + delta), scale * (qb + delta));
+                    }
+                }
+                uint4* dst = reinterpret_cast<uint4*>(&wt[ur][32 * uj]);
+#pragma unroll
+                for (int k = 0; k < 4; ++k) dst[k] = make_uint4(hw[4*k], hw[4*k+1], hw[4*k+2], hw[4*k+3]);
+            } else {
             if constexpr (HG || (STRATA_NH_Q2FAST && WT == T_Q2_0)) {
                 uint32_t hw[16];
                 put_fast<WT, SS>(raw, sgrid, ssign, hw);
@@ -1601,6 +1640,7 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
             uint4* d = reinterpret_cast<uint4*>(&wt[ur][32 * uj]);
 #pragma unroll
             for (int k = 0; k < 4; ++k) d[k] = make_uint4(hw[4 * k], hw[4 * k + 1], hw[4 * k + 2], hw[4 * k + 3]);
+            }
         };
         __syncthreads();                                  // the previous item is done with the buffers
         if (tid < TP) {
@@ -2089,11 +2129,74 @@ int pick_ww(int64_t n, int n_expert) {
 // pack - gate/up Q4_K / Q5_K / IQ4_XS with a Q5_K / Q6_K down (whole super-blocks along n_ff); the widths are the compiled
 // geometry's (GU_ROWS_* / D_ROWS_*).  STRATA_PF_FUSED=0 or STRATA_PF_FUSED_NATIVE=0: MMQ as before.
 constexpr bool kKqDown = !strata::core::kFlashNextShape && D_ROWS_K % 256 == 0;
+// First GSQ experiment: only the dominant homogeneous IQ3_S pair, only
+// q4_lite 2048 x 512 and only the 128-token FP16 pair path.
+bool gsq_iq3s_pair_shape(int gu_type, int d_type) {
+#if defined(__HIPCC__)
+    static const bool enabled = [] {
+        const char* v = std::getenv("STRATA_PF_GSQ_IQ3S_PAIR");
+        const char* q = std::getenv("STRATA_PF_F16_QUAD");
+        return v && std::strcmp(v, "1") == 0 && (!q || std::atoi(q) == 0);
+    }();
+    // Keep the validated homogeneous path unchanged unless the new flag
+    // explicitly admits the two mixed pairs.
+    static const bool mixed = [] {
+        const char* v = std::getenv("STRATA_PF_GSQ_IQ3S_MIXED");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    static const bool all_iq3s = [] {
+        const char* v = std::getenv("STRATA_PF_GSQ_IQ3S_ALL");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    return enabled && GU_ROWS_K == 2048 && D_ROWS_K == 512 &&
+           d_type == T_IQ3_S &&
+           (gu_type == T_IQ3_S || (mixed && (gu_type == T_IQ2_S || gu_type == T_IQ2_XXS)) ||
+            (all_iq3s && (gu_type == T_IQ2_XS || gu_type == T_IQ3_XXS)));
+#else
+    (void)gu_type; (void)d_type;
+    return false;
+#endif
+}
+// Explicit allowlist, per-pair opt-in: failed or slower pairs can stay on
+// their original paths. Never turn on unmeasured type/geometry combinations.
+bool gsq_extra_pair_shape(int gu_type, int d_type) {
+#if defined(__HIPCC__)
+    if (GU_ROWS_K != 2048 || D_ROWS_K != 512) return false;
+    const bool known =
+        (gu_type == T_IQ1_M && d_type == T_IQ2_XXS) ||
+        (gu_type == T_IQ2_XXS && d_type == T_IQ2_XS) ||
+        (gu_type == T_IQ2_S && (d_type == T_IQ2_S || d_type == T_IQ3_XXS)) ||
+        (gu_type == T_IQ2_XS && (d_type == T_IQ2_S || d_type == T_IQ3_XXS)) ||
+        (gu_type == T_IQ3_S && d_type == T_IQ2_S) ||
+        (gu_type == T_IQ3_XXS && d_type == T_IQ3_XXS);
+    if (!known) return false;
+    static const std::string allow = [] {
+        const char* v = std::getenv("STRATA_PF_GSQ_EXTRA_PAIRS");
+        const char* q = std::getenv("STRATA_PF_F16_QUAD");
+        if (!v || (q && std::atoi(q) != 0)) return std::string();
+        return std::string(",") + v + ",";
+    }();
+    char key[24]; std::snprintf(key, sizeof key, ",%d/%d,", gu_type, d_type);
+    return allow.find(key) != std::string::npos;
+#else
+    (void)gu_type; (void)d_type;
+    return false;
+#endif
+}
 bool kq_pair_shape(int gu_type, int d_type) {
 #if defined(__HIPCC__)
     if constexpr (!kKqDown) return false;
+    if (gsq_iq3s_pair_shape(gu_type, d_type) || gsq_extra_pair_shape(gu_type, d_type)) return true;
     const bool gu_ok = gu_type == T_Q4_K || gu_type == T_Q5_K || gu_type == T_IQ4_XS;
-    const bool d_ok = d_type == T_Q5_K || d_type == T_Q6_K;
+    // Local experimental IQ4_XS/Q4_K down: only the q4_lite pair kernel,
+    // with its full 256-value super-block reader. Default behaviour unchanged.
+    static const bool q4k_down = [] {
+        const char* v = std::getenv("STRATA_PF_Q4K_DOWN");
+        return v && v[0] == '1' && v[1] == '\0';
+    }();
+    const bool d_ok = d_type == T_Q5_K || d_type == T_Q6_K ||
+        (q4k_down && GU_ROWS_K == 2048 && D_ROWS_K == 512 &&
+         gu_type == T_IQ4_XS && d_type == T_Q4_K);
     return gu_ok && d_ok;
 #else
     (void) gu_type; (void) d_type;
@@ -2404,6 +2507,14 @@ void experts_native_f16(const Batch& b, const NativeGeom& g, int n_expert, int64
                              if (qd_) {} else if (pgu) native_h11p_kernel<T, true><<<STRATA_GP_GU(T), NW_THREADS, 0, s>>>(b, g, tb, x, src, h, nullptr); \
                              else native_h11_kernel<T, true><<<g_gu, NW_THREADS, 0, s>>>(b, g, tb, x, src, h, nullptr); } while (0)
     switch (g.gu_type) {
+#if STRATA_FUSED_GEO_SEL
+        case T_IQ1_M:
+            if (!pgu || !pd || quad || !gsq_extra_pair_shape(g.gu_type, g.d_type)) {
+                std::fprintf(stderr, "GSQ IQ1_M requires validated pair path\n"); std::exit(1);
+            }
+            native_h11p_kernel<T_IQ1_M, true><<<STRATA_GP_GU(T_IQ1_M), NW_THREADS, 0, s>>>(b, g, tb, x, src, h, nullptr);
+            break;
+#endif
         case T_IQ2_XXS: STRATA_NH_GU(T_IQ2_XXS); break;
         case T_IQ2_XS: STRATA_NH_GU(T_IQ2_XS); break;
         case T_IQ2_S: STRATA_NH_GU(T_IQ2_S); break;
@@ -2423,12 +2534,87 @@ void experts_native_f16(const Batch& b, const NativeGeom& g, int n_expert, int64
     // [claude] q4pf: the K-quant downs (a generic lambda, so a shape without whole super-blocks along n_ff instantiates none)
     auto kq_down = [&](auto on) -> bool {
         if constexpr (decltype(on)::value) {
+            if (g.d_type == T_Q4_K) {
+                if (!pd || !kq_pair_shape(g.gu_type, g.d_type)) {
+                    std::fprintf(stderr, "experimental Q4_K down requires the FP16 pair kernel\n");
+                    std::exit(1);
+                }
+                if (quad && (pair_mask & 2)) {
+                    native_h11p_kernel<T_Q4_K, false, 4><<<gq_d, 512, 0, s>>>(b, g, tb, h, src, nullptr, dm);
+                } else {
+                    native_h11p_kernel<T_Q4_K, false><<<STRATA_GP_D(T_Q4_K), NW_THREADS, 0, s>>>(b, g, tb, h, src, nullptr, dm);
+                }
+                static const bool logged = [] {
+                    std::fprintf(stderr, "strata: experimental IQ4_XS/Q4_K FP16 fused down active\n");
+                    return true;
+                }();
+                (void) logged;
+                return true;
+            }
             if (g.d_type == T_Q5_K) { STRATA_NH_D(T_Q5_K); return true; }
             if (g.d_type == T_Q6_K) { STRATA_NH_D(T_Q6_K); return true; }
         }
         return false;
     };
-    if (kq_down(std::integral_constant<bool, kKqDown>{})) {}
+    if (gsq_iq3s_pair_shape(g.gu_type, g.d_type)) {
+        if (!pgu || !pd || quad) {
+            std::fprintf(stderr, "experimental GSQ IQ3_S pair requires FP16 pairs=3, quad=0\n");
+            std::exit(1);
+        }
+        native_h11p_kernel<T_IQ3_S, false><<<STRATA_GP_D(T_IQ3_S), NW_THREADS, 0, s>>>(b, g, tb, h, src, nullptr, dm);
+        if (g.gu_type == T_IQ2_S) {
+            static const bool logged = [] {
+                std::fprintf(stderr, "strata: experimental GSQ IQ2_S/IQ3_S FP16 pair active\n");
+                return true;
+            }();
+            (void)logged;
+        } else if (g.gu_type == T_IQ2_XXS) {
+            static const bool logged = [] {
+                std::fprintf(stderr, "strata: experimental GSQ IQ2_XXS/IQ3_S FP16 pair active\n");
+                return true;
+            }();
+            (void)logged;
+        } else if (g.gu_type == T_IQ2_XS) {
+            static const bool logged = [] {
+                std::fprintf(stderr, "strata: experimental GSQ IQ2_XS/IQ3_S FP16 pair active\n");
+                return true;
+            }();
+            (void)logged;
+        } else if (g.gu_type == T_IQ3_XXS) {
+            static const bool logged = [] {
+                std::fprintf(stderr, "strata: experimental GSQ IQ3_XXS/IQ3_S FP16 pair active\n");
+                return true;
+            }();
+            (void)logged;
+        } else {
+            static const bool logged = [] {
+                std::fprintf(stderr, "strata: experimental GSQ IQ3_S/IQ3_S FP16 pair active\n");
+                return true;
+            }();
+            (void)logged;
+        }
+    }
+    else if (gsq_extra_pair_shape(g.gu_type, g.d_type)) {
+        if (!pgu || !pd || quad) {
+            std::fprintf(stderr, "GSQ extra pair requires FP16 pairs=3, quad=0\n"); std::exit(1);
+        }
+        auto extra_down = [&](auto on) {
+            if constexpr (decltype(on)::value) {
+                switch (g.d_type) {
+                    case T_IQ2_XXS: native_h11p_kernel<T_IQ2_XXS, false><<<STRATA_GP_D(T_IQ2_XXS), NW_THREADS, 0, s>>>(b,g,tb,h,src,nullptr,dm); break;
+                    case T_IQ2_XS: native_h11p_kernel<T_IQ2_XS, false><<<STRATA_GP_D(T_IQ2_XS), NW_THREADS, 0, s>>>(b,g,tb,h,src,nullptr,dm); break;
+                    case T_IQ2_S: native_h11p_kernel<T_IQ2_S, false><<<STRATA_GP_D(T_IQ2_S), NW_THREADS, 0, s>>>(b,g,tb,h,src,nullptr,dm); break;
+                    case T_IQ3_XXS: native_h11p_kernel<T_IQ3_XXS, false><<<STRATA_GP_D(T_IQ3_XXS), NW_THREADS, 0, s>>>(b,g,tb,h,src,nullptr,dm); break;
+                    default: std::fprintf(stderr, "GSQ extra down invalid\n"); std::exit(1);
+                }
+            } else { std::fprintf(stderr, "GSQ extra geometry invalid\n"); std::exit(1); }
+        };
+        extra_down(std::integral_constant<bool, kKqDown>{});
+        static std::atomic_bool logged[32][32]{};
+        if (!logged[g.gu_type][g.d_type].exchange(true))
+            std::fprintf(stderr, "strata: experimental GSQ extra %d/%d FP16 pair active\n",g.gu_type,g.d_type);
+    }
+    else if (kq_down(std::integral_constant<bool, kKqDown>{})) {}
     else
 #endif
     if (g.d_type == T_Q2_0) STRATA_NH_D(T_Q2_0);

@@ -470,6 +470,30 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
     return true;
 }
 
+bool conversation_snapshot_save_prefix(SavedConversation& image, const ConversationCheckpoint& prefix,
+                                       const SessionState& ss, const ModelGeometry& g,
+                                       const QsaState* draft, bool cvec, std::string& error) {
+    const std::vector<ConversationCheckpoint> none;
+    const ConversationView view{prefix.ids, prefix.imgs, none, cvec};
+    if (!view_validate(view, ss, g, error) ||
+        !conversation_checkpoint_validate(prefix, ss, g, error) || !sync(error)) return false;
+    SavedConversation captured;
+    captured.geometry = geometry_key(g);
+    captured.layer_lo = ss.layer_lo; captured.layer_hi = ss.layer_hi;
+    captured.live = prefix;
+    captured.live.pinned = false;
+    captured.cvec = cvec;
+    const int64_t upto = (int64_t)prefix.ids.size();
+    const size_t layers = owned_qsa(ss);
+    captured.kv.resize(layers + (draft ? 1 : 0));
+    for (size_t j = 0; j < layers; ++j)
+        if (!conversation_kv_save(captured.kv[j], owned(ss, j), g, upto, true, error)) return false;
+    if (draft && !conversation_kv_save(captured.kv.back(), *draft, g, upto, false, error)) return false;
+    if (!conversation_snapshot_validate(captured, ss, g, draft, error)) return false;
+    image = std::move(captured);
+    return true;
+}
+
 bool conversation_snapshot_sources(SavedConversation& meta, std::vector<SessionKvSource>& sources,
                                    const ConversationView& view, const SessionState& ss, const ModelGeometry& g,
                                    const QsaState& draft, std::string& error) {

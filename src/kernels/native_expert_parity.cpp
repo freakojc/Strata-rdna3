@@ -27,6 +27,7 @@
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/core/native_dense.hpp"
+#include "strata/core/geometry.hpp"
 #include "strata/core/expert_source.hpp"
 
 #include <fstream>
@@ -59,7 +60,7 @@ static double rel(const std::vector<float>& a, const std::vector<float>& b) {
 
 namespace {
 constexpr int NT = 3, E = 7;
-constexpr int64_t H = 2560, FF = 640;
+constexpr int64_t H = strata::core::kCompiledGeometry.n_embd, FF = strata::core::kCompiledGeometry.n_ff;
 
 // The three ways and the dequantizers for one expert blob; returns the number of failed checks.
 int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int seed, const std::string& label,
@@ -855,7 +856,7 @@ int main(int argc, char** argv) {
         const strata::GgufModel model(strata::gguf_split_paths(argv[1]));
         std::vector<int> layers;
         for (int i = 2; i < argc; ++i) layers.push_back(std::atoi(argv[i]));
-        if (layers.empty()) layers = {0, 1, 2, 3, 20, 47};
+        if (layers.empty()) layers = {0, 1, 2, 3, 20, (int) strata::core::kCompiledGeometry.n_layers - 1};
         for (int l : layers) {
             const strata::TensorInfo* t[3] = {};
             const uint8_t* data[3] = {};
@@ -870,6 +871,14 @@ int main(int argc, char** argv) {
             std::string err;
             if (!cpu::native_fmt((int) t[0]->type, (int) t[2]->type, H, FF, f, err)) {
                 std::printf("layer %d: %s\n", l, err.c_str()); ++failures; continue;
+            }
+            if (t[0]->shape.size() != 3 || t[1]->shape.size() != 3 || t[2]->shape.size() != 3 ||
+                t[0]->shape[0] != (uint64_t) H || t[0]->shape[1] != (uint64_t) FF ||
+                t[1]->shape[0] != (uint64_t) H || t[1]->shape[1] != (uint64_t) FF ||
+                t[2]->shape[0] != (uint64_t) FF || t[2]->shape[1] != (uint64_t) H ||
+                t[0]->shape[2] <= E || t[1]->shape[2] <= E || t[2]->shape[2] <= E || t[0]->type != t[1]->type ||
+                !strata::kernels::native_expert_supported(f.gu_type, f.d_type, H, FF)) {
+                std::printf("layer %d: incompatible expert geometry or type\n", l); ++failures; continue;
             }
             std::vector<uint8_t> blob(f.bytes);
             std::memcpy(blob.data(), data[0] + (size_t) E * f.up_off, f.up_off);

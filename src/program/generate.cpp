@@ -27,6 +27,7 @@
 #include "strata/core/batch_telemetry.hpp"
 #include "strata/core/dma_batch.hpp"
 #include "strata/core/device.hpp"
+#include "strata/core/startup_vram.hpp"
 #include "strata/core/remote_expert_opt.hpp"
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/conversation_snapshot.hpp"
@@ -3639,6 +3640,23 @@ int main(int argc, char** argv) {
                      primary_device);
         return 2;
     }
+    const bool bounded_elastic = [] {
+        const char* v = std::getenv("STRATA_BOUNDED_ELASTIC");
+        return v && std::atoi(v) != 0;
+    }();
+    if (bounded_elastic && (!o.kv_grow || !o.serve || !o.resident_cpu_experts ||
+                            o.resident_budget != 0 || o.adapt_async)) {
+        std::fprintf(stderr, "bounded elastic: requires serve, --kv-grow, --resident-experts, and non-asynchronous expert placement\n");
+        return 2;
+    }
+    const int64_t bounded_budget_cap = [] {
+        const char* v = std::getenv("STRATA_BOUNDED_ELASTIC_OUTPUT_PREFILL");
+        return v ? std::max<int64_t>(256, std::atoll(v)) : INT64_MAX / 2;
+    }();
+    const int64_t fallback_target = [] {
+        const char* v = std::getenv("STRATA_CONV_FALLBACK_PREFIX");
+        return v ? std::max<int64_t>(0, std::atoll(v)) : 0;
+    }();
     bool split_own_auto = false;   // #340: the split keeps own prompt buffers by its rule (not --no-prefill-borrow)
     if (o.mmap_experts && !o.shared_expert_arena.empty()) {
         std::fprintf(stderr, "strata generate: --shared-expert-arena backs the resident arena and cannot be used with --mmap-experts\n");
@@ -5945,13 +5963,17 @@ int main(int argc, char** argv) {
             for (const int r : o.expert_cache_remote) remote = remote || r > 0;
             const bool asked = ev != nullptr && ev[0] != '\0' ? ev[0] != '0' : o.kv_grow;
             const bool on = asked && !multi_gpu && o.kv_resident <= 0 &&
-                            !o.expert_profile.empty() && !o.resident_cpu_experts && o.expert_cache != 0 && !remote &&
+                            !o.expert_profile.empty() && (!o.resident_cpu_experts || bounded_elastic) && o.expert_cache != 0 && !remote &&
                             strata::core::vmm_available() &&
                             // the batch slots carve their own K/V and --vram-elastic's cache is not one VMM range
                             o.batch == 0 && !o.vram_elastic && o.peer_device < 0;
             if (asked && !on)
                 std::fprintf(stderr, "strata generate: --kv-grow is off (one GPU, a profile, the whole K/V in VRAM, "
                                      "every expert in RAM, no --batch, --vram-elastic or --peer-device)\n");
+            if (bounded_elastic && !on) {
+                std::fprintf(stderr, "bounded elastic: unsupported device or mode; refusing to fall back\n");
+                return 1;
+            }
             const char* iv = std::getenv("STRATA_KV_GROW_INIT");
             strata::core::qsa_set_kv_elastic(on, iv != nullptr && std::atoll(iv) > 0 ? std::atoll(iv) : 16384);
             strata::core::ExpertCache::set_vmm(on);
@@ -7074,6 +7096,39 @@ int main(int argc, char** argv) {
     strata::core::ExpertCache xcache;
     // THE HEAD BEFORE THE CACHE: the native head and the logits are allocated above, before the expert arena (#620)
     const bool auto_cache = o.expert_cache < 0;
+    // Experimental startup-only path; leave explicit expert counts (including bounded elastic 512K) untouched.
+    bool physical_startup_budget = false;
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+    const char* physical_budget_env = std::getenv("STRATA_STARTUP_VRAM_BUDGET");
+    physical_startup_budget = physical_budget_env && physical_budget_env[0] == '1' &&
+        auto_cache && !multi_gpu && !bounded_elastic && o.serve && o.vram_reserve_given &&
+        o.vram_reserve_mib >= 0 && !o.expert_cache_per_layer && o.planner.empty() && o.planner_shadow.empty() && o.batch <= 0;
+#endif
+    int64_t startup_pending = 0;
+    int64_t startup_min_slots = 1;
+    int64_t startup_hard_cap = 0;
+    if (physical_startup_budget) {
+        const char* cap = std::getenv("STRATA_STARTUP_EXPERT_CAP");
+        if (cap && std::atoll(cap) > 0) startup_hard_cap = std::atoll(cap);
+    }
+    auto startup_room = [&](const char* phase, int64_t pending, size_t& room) -> bool {
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+        strata::core::StartupVramReading r{};
+        if (physical_startup_budget && strata::core::read_startup_vram(r) && strata::core::startup_vram_valid(r)) {
+            const uint64_t target = (uint64_t)o.vram_reserve_mib << 20;
+            room = (size_t) strata::core::startup_cache_room(r, target, (uint64_t)pending);
+            std::fprintf(stderr, "startup VRAM [%s]: physical free=%llu MiB, target=%d MiB, HIP free=%llu MiB, "
+                "DXGI budget=%llu MiB usage=%llu MiB, WDDM headroom=%lld MiB, pending=%lld MiB, cache room=%llu MiB\n",
+                phase, (unsigned long long)(strata::core::vram_sub(r.total,r.dedicated_used)>>20), o.vram_reserve_mib,
+                (unsigned long long)(r.hip_free>>20), (unsigned long long)(r.budget>>20),
+                (unsigned long long)(r.process_usage>>20), (long long)(((int64_t)r.budget-(int64_t)r.process_usage)/1048576), (long long)(pending>>20),
+                (unsigned long long)(room>>20));
+            return true;
+        }
+#endif
+        (void)phase; (void)pending; (void)room;
+        return false;
+    };
     bool reserve_adapted = false;   // #496: the auto sizing lowered the reserve so a small card's cache fits
     // --pipeline-windows: what it allocates on CUDA0 after the cache (see kPipeWindowMib)
     const int64_t pipe_first = o.pipeline_windows <= 0 ? (kPipeWindowMib << 20)
@@ -7168,9 +7223,26 @@ int main(int argc, char** argv) {
         if (use_df2 && native_head.loaded()) mtp_bind += df2_head_bytes(native_head.row_bytes(), n_vocab);   // DFlash2's own draft head and logits, bound after this
         if (use_df2 && o.serve) mtp_bind += (int64_t) 2048 * (int64_t) df2.tap_layers().size() * (int64_t) g.n_embd * 4;   // [claude] df2q4: serve's prompt tap staging
 #endif
-        const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;
+        startup_pending = ((int64_t)prefill_mib << 20) + mtp_bind + pipe_first;
+        // Provisional measured reserve for main verifier and small late allocations; not an exact geometry estimate.
+        // Final startup audit is independent of this estimate.
+        if (physical_startup_budget) startup_pending += 128ll << 20;
+        int64_t reserve = (((int64_t) o.vram_reserve_mib) << 20) + startup_pending;
+        if (physical_startup_budget) {
+            size_t room = 0;
+            if (!startup_room("initial", startup_pending, room)) {
+                std::fprintf(stderr, "startup VRAM: adapter counter unavailable; refusing experimental budget mode\n");
+                return 2;
+            }
+            free_b = room;
+            reserve = 0;
+        }
         const int64_t blob = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
         int64_t slots = ((int64_t) free_b - reserve) / blob;
+        // Uniform slot count is an estimate of the byte budget. For a native
+        // profile we enforce the real count separately in its sized-slot loop.
+        if (startup_hard_cap > 0 && !(native_pack && !profile.empty()))
+            slots = std::min<int64_t>(slots, startup_hard_cap);
         if (!profile.empty()) slots = std::min<int64_t>(slots, (int64_t) profile.size());
 #if defined(STRATA_GPU_METAL)
         // Metal: the decode window reads its experts from its own arena (metal/src/engine/window.cpp), and the device copies the shared host
@@ -7186,7 +7258,10 @@ int main(int argc, char** argv) {
         }
 #endif
         o.expert_cache = (int) std::max<int64_t>(slots, 0);
-        std::fprintf(stderr, "strata generate: expert cache auto: %.2f GiB free, %d MiB reserved (+%lld MiB for the "
+        if (physical_startup_budget)
+            std::fprintf(stderr, "startup VRAM: expert cache capacity %.2f GiB (after target and pending), selected %d slots\n",
+                         (double)free_b / 1073741824.0, o.expert_cache);
+        else std::fprintf(stderr, "strata generate: expert cache auto: %.2f GiB free, %d MiB reserved (+%lld MiB for the "
                              "draft head) -> %d slots\n",
                      (double) free_b / 1073741824.0, o.vram_reserve_mib, (long long) (mtp_bind >> 20), o.expert_cache);
 #if defined(STRATA_USE_HIP) && !defined(_WIN32)
@@ -7236,6 +7311,11 @@ int main(int argc, char** argv) {
                 o.expert_cache = (int) s2;
                 reserve_adapted = true;
             }
+        }
+        if (physical_startup_budget) startup_min_slots = min_slots;
+        if (physical_startup_budget && o.expert_cache < min_slots) {
+            std::fprintf(stderr, "startup VRAM: not enough room for the minimum cache\n");
+            return 2;
         }
         if (o.expert_cache == 0) {
             // what is short, and what makes room: the numbers a small card picks from
@@ -7321,6 +7401,7 @@ int main(int argc, char** argv) {
         uint64_t used = 0;
         const size_t keep_free = ((size_t) o.vram_reserve_mib << 20) + (size_t) pipe_first;
         size_t free_room = free_b > keep_free ? free_b - keep_free : 0;
+        if (physical_startup_budget && !startup_room("sized slots", startup_pending, free_room)) return 2;
         const uint64_t cap = std::min<uint64_t>(budget, (uint64_t) free_room);
         if (tpd.on && tpd.derive && !tpd.done) {
             // [claude] dealb-20261201: b*, now that both rooms are known and before either cache is filled.  CUDA0's cap is the
@@ -7351,6 +7432,7 @@ int main(int argc, char** argv) {
                          tpd.mode.c_str(), dl.sel[0].size(), dl.sel[1].size(), (long long) bs.at.b);
         }
         for (const auto& pr : profile) {
+            if (!strata::core::startup_vram_slot_allowed((int64_t)sized_slots.size(), startup_hard_cap)) break;
             const uint64_t b = (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) lay.blob_bytes(pr.first), slot_guard);
             if (used + b > cap) break;
             used += b;
@@ -7398,6 +7480,15 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: uniform expert slots, no guard (STRATA_MMQ_DIRECT): an expert is read "
                                  "in its slot where the slot's slack covers the over-read\n");
     }
+    if (startup_hard_cap > 0) {
+        std::fprintf(stderr, "startup VRAM: actual slot hard cap %lld, planned %d\n",
+                     (long long)startup_hard_cap, o.expert_cache);
+        if (o.expert_cache > startup_hard_cap) return 2;
+    }
+    if (physical_startup_budget && o.expert_cache < startup_min_slots) {
+        std::fprintf(stderr, "startup VRAM: sized expert cache below required minimum\n");
+        return 2;
+    }
     if (o.expert_cache > 0) {
         // keep the first `keep_bytes` of the cache (the profile's hottest experts first); false when nothing is left
         auto shrink_to = [&](int64_t keep_bytes) -> bool {
@@ -7428,6 +7519,7 @@ int main(int argc, char** argv) {
                 o.expert_cache = (int) (keep_bytes / (int64_t) strata::kernels::cpu::expert_layout().max_blob);
             }
             if (o.expert_cache <= 0) { o.expert_cache = 0; sized_slots.clear(); return false; }
+            if (physical_startup_budget && o.expert_cache < startup_min_slots) return false;
             return true;
         };
         auto cache_bytes = [&]() -> int64_t {
@@ -7481,23 +7573,51 @@ int main(int argc, char** argv) {
 #endif
                 return 1;
             }
-            if (!auto_cache || attempt - failed >= 6) break;
-            cudaMemset(xcache.device_slot(0), 0, (size_t) xcache.bytes());
-            cudaDeviceSynchronize();
+            if (!auto_cache || (!physical_startup_budget && attempt - failed >= 6)) break;
+            if (physical_startup_budget && attempt - failed >= 8) {
+                std::fprintf(stderr, "startup VRAM: expert-cache writeback retries exhausted\n");
+                return 2;
+            }
+            const auto zero_status = cudaMemset(xcache.device_slot(0), 0, (size_t) xcache.bytes());
+            const auto sync_status = cudaDeviceSynchronize();
+            if (physical_startup_budget && (zero_status != cudaSuccess || sync_status != cudaSuccess)) return 2;
             size_t free_b = 0, total_b = 0;
-            free_b = strata::core::device_free_bytes(); (void) total_b;
+            if (!physical_startup_budget) free_b = strata::core::device_free_bytes();
+            (void) total_b;
             const int64_t want = ((int64_t) o.vram_reserve_mib << 20) + pipe_first;
-            if ((int64_t) free_b >= want - (64ll << 20)) break;
+            int64_t startup_deficit = 0;
+            if (physical_startup_budget) {
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+                strata::core::StartupVramReading r{};
+                if (!strata::core::read_startup_vram(r) || !strata::core::startup_vram_valid(r)) return 2;
+                const int64_t physical = (int64_t)strata::core::vram_sub(r.total,r.dedicated_used);
+                const int64_t headroom = (int64_t)r.budget - (int64_t)r.process_usage;
+                const int64_t target = (int64_t)o.vram_reserve_mib << 20;
+                startup_deficit = strata::core::startup_vram_deficit(r, target, startup_pending);
+                std::fprintf(stderr, "startup VRAM [writeback]: physical free=%lld MiB, target=%d MiB, HIP free=%llu MiB, pending=%lld MiB, "
+                    "WDDM headroom=%lld MiB, deficit=%lld MiB\n",
+                    (long long)(physical>>20), o.vram_reserve_mib, (unsigned long long)(r.hip_free>>20), (long long)(startup_pending>>20),
+                    (long long)(headroom>>20), (long long)(startup_deficit/1048576));
+                if (startup_deficit <= 0) break;
+#endif
+            } else if ((int64_t) free_b >= want - (64ll << 20)) break;
             // short by (want - free); a figure of 0 only says "at least": the first two such reads give back 1 GiB
             // each (under WDDM the free figure read before the allocation runs ~0.7 GiB high), later ones a quarter
-            int64_t give = want - (int64_t) free_b + (64ll << 20);
-            if (free_b < ((size_t) 16 << 20))
-                give = std::max<int64_t>(give, ++zero_reads <= 2 ? 1ll << 30 : xcache.bytes() / 4);
+            int64_t give = 0;
+            if (physical_startup_budget) {
+                give = strata::core::startup_vram_release(startup_deficit);
+                std::fprintf(stderr, "startup VRAM: release %lld MiB (deficit %lld MiB plus safety margin)\n",
+                    (long long)(give>>20), (long long)(startup_deficit>>20));
+            } else {
+                give = want - (int64_t) free_b + (64ll << 20);
+                if (free_b < ((size_t) 16 << 20))
+                    give = std::max<int64_t>(give, ++zero_reads <= 2 ? 1ll << 30 : xcache.bytes() / 4);
+                std::fprintf(stderr, "strata generate: only %lld MiB free once the slots are written (reserve %d MiB); "
+                                     "shrinking the expert cache\n", (long long) (free_b >> 20), o.vram_reserve_mib);
+            }
             const int64_t keep_bytes = xcache.bytes() - give;
-            std::fprintf(stderr, "strata generate: only %lld MiB free once the slots are written (reserve %d MiB); "
-                                 "shrinking the expert cache\n", (long long) (free_b >> 20), o.vram_reserve_mib);
             xcache.close();
-            if (!shrink_to(keep_bytes)) break;
+            if (!shrink_to(keep_bytes)) { if (physical_startup_budget) return 2; break; }
         }
         if (failed > 0 && o.expert_cache > 0)
             std::fprintf(stderr, "strata generate: expert cache: %d slots (%.2f GiB) after %d smaller tries - a bigger "
@@ -8981,18 +9101,84 @@ int main(int argc, char** argv) {
         int64_t floor = 128;              // the cache keeps at least these slots
         int64_t step = 8192;              // the K/V grows in whole steps of cells
         int64_t cells = 0;                // what every K/V pool holds now
+        int64_t min_cells = 0;            // bounded: preserve initial physical allocation
         std::vector<strata::core::VmmChunk> spare;   // out of the cache, not (yet) in the K/V
         int64_t grows = 0, trims = 0, fresh = 0, evicted = 0, refilled = 0;
+        std::vector<int32_t> original_owner;
+        std::vector<uint8_t> protected_expert;
     } kvg;
+    const bool bounded_selftest = bounded_elastic && [] {
+        const char* v = std::getenv("STRATA_BOUNDED_ELASTIC_SELFTEST");
+        return v && std::atoi(v) != 0;
+    }();
+    const bool bounded_hot_move = bounded_elastic && [] {
+        const char* v = std::getenv("STRATA_BOUNDED_HOT_MOVE");
+        return v && std::atoi(v) != 0;
+    }();
+    const bool bounded_verify_moves = bounded_elastic && (bounded_selftest || [] {
+        const char* v = std::getenv("STRATA_BOUNDED_VERIFY_MOVES");
+        return v && std::atoi(v) != 0;
+    }());
+    auto kvg_available = [&]() -> int64_t {
+        if (!kvg.on || xcache.vmm_range() == nullptr) return 0;
+        const auto& r = *xcache.vmm_range();
+        const uint64_t G = strata::core::vmm_granularity();
+        const int64_t c0 = (int64_t)((xcache.slot_offset(kvg.floor) + G - 1) / G);
+        const int64_t c1 = (int64_t)(xcache.slot_offset(kvg.top) / G);
+        int64_t n = (int64_t)kvg.spare.size();
+        for (int64_t c = c0; c < c1; ++c) n += r.mapped(c) ? 1 : 0;
+        return n;
+    };
     auto kvg_start = [&](int64_t top) {
         kvg.on = strata::core::qsa_kv_elastic() && xcache.vmm_range() != nullptr && d_res != nullptr &&
                  !host_res.empty() && srcp != nullptr && top > kvg.floor;
+        if (bounded_elastic && (!kvg.on || !src.complement_ready())) {
+            std::fprintf(stderr, "bounded elastic: required VMM cache or resident complement unavailable\n");
+            std::exit(1);
+        }
         if (!kvg.on) return;
         kvg.top = kvg.lo = top;
         kvg.cells = strata::core::qsa_kv_elastic_cells();
+        kvg.min_cells = std::min<int64_t>(o.max_context, kvg.cells);
         if (const char* v = std::getenv("STRATA_KV_GROW_STEP"); v != nullptr && std::atoll(v) > 0) kvg.step = std::atoll(v);
         // tests: the cache keeps this many slots (its size: the K/V grows into new VRAM only)
         if (const char* v = std::getenv("STRATA_KV_GROW_FLOOR"); v != nullptr && std::atoll(v) > 0) kvg.floor = std::atoll(v);
+        if (bounded_elastic) {
+            // Only the contiguous tail whose immutable experts have RAM copies may be donated.
+            kvg.floor = std::max<int64_t>(128, xcache.slots() - src.resident_lent_slots());
+            if (kvg.floor >= top) {
+                std::fprintf(stderr, "bounded elastic: no RAM-backed donor slots below prompt loan\n");
+                std::exit(1);
+            }
+            kvg.original_owner.assign((size_t)xcache.slots(), -1);
+            kvg.protected_expert.assign(host_res.size(), 0);
+            for (size_t i = 0; i < host_res.size(); ++i) {
+                if (host_res[i] >= 0) {
+                    if (host_res[i] >= xcache.slots() || kvg.original_owner[(size_t)host_res[i]] >= 0)
+                        std::exit(1);
+                    kvg.original_owner[(size_t)host_res[i]] = (int32_t)i;
+                    if (host_res[i] >= kvg.floor) kvg.protected_expert[i] = 1;
+                }
+                if ((host_res[i] < 0 || host_res[i] >= kvg.floor) &&
+                    !src.has_resident(i / g.n_expert, i % g.n_expert)) {
+                    std::fprintf(stderr, "bounded elastic: missing RAM backing for expert %zu\n", i);
+                    std::exit(1);
+                }
+            }
+            const int64_t required = strata::core::qsa_kv_elastic_need(o.max_context);
+            const int64_t available = kvg_available();
+            std::fprintf(stderr, "bounded elastic: capacity preflight initial=%lld max=%lld page_bytes=%llu need_pages=%lld available_pages=%lld\n",
+                         (long long)kvg.min_cells, (long long)o.max_context,
+                         (unsigned long long)strata::core::vmm_granularity(),
+                         (long long)required, (long long)available);
+            if (required > available) {
+                std::fprintf(stderr, "bounded elastic: insufficient donor pages for advertised context; refusing startup\n");
+                std::exit(1);
+            }
+            std::fprintf(stderr, "bounded elastic: %lld donor slots, protected floor %lld, RAM complement %.2f GiB\n",
+                         (long long)(top - kvg.floor), (long long)kvg.floor,
+                         (double)src.resident_bytes() / 1073741824.0);
+        }
         std::fprintf(stderr, "strata generate: elastic K/V: %lld of %lld cells in VRAM (%.2f of %.2f GiB); the expert "
                              "cache (%lld slots) gives the K/V room below slot %lld as the context grows\n",
                      (long long) kvg.cells, (long long) o.max_context,
@@ -9007,7 +9193,13 @@ int main(int argc, char** argv) {
         const int64_t target = std::min<int64_t>(o.max_context, (cells + kvg.step - 1) / kvg.step * kvg.step);
         const int64_t need = strata::core::qsa_kv_elastic_need(target);
         if (need == 0) { kvg.cells = strata::core::qsa_kv_elastic_cells(); return true; }
+        if (bounded_elastic && need > kvg_available()) {
+            std::fprintf(stderr, "bounded elastic: capacity check failed before mutation: need=%lld available=%lld\n",
+                         (long long)need, (long long)kvg_available());
+            return false;
+        }
         quiesce();
+        if (bounded_elastic && cudaDeviceSynchronize() != cudaSuccess) return false;
         strata::core::VmmRange& r = *xcache.vmm_range();
         const uint64_t G = strata::core::vmm_granularity();
         std::vector<int32_t> owner;   // slot -> residency index
@@ -9023,6 +9215,7 @@ int main(int argc, char** argv) {
         };
         const auto& lay = strata::kernels::cpu::expert_layout();
         int64_t gave = 0, moved = 0;
+        std::vector<std::pair<int32_t,int32_t>> verified_moves;
         auto freeable = [&]() -> int64_t {   // mapped chunks wholly inside [lo, top): a chunk a live slot shares stays
             const int64_t c0 = (int64_t) ((xcache.slot_offset(kvg.lo) + G - 1) / G);
             const int64_t c1 = (int64_t) (xcache.slot_offset(kvg.top) / G);
@@ -9047,7 +9240,41 @@ int main(int argc, char** argv) {
             if (const int32_t oi = owner[(size_t) kvg.lo]; oi >= 0) {
                 const int64_t layer = oi / g.n_expert;
                 int32_t vi = -1;
-                if (!cold.empty() && cold.back().first < heat(oi)) {
+                if (bounded_elastic && !src.has_resident(layer, oi % g.n_expert)) {
+                    std::fprintf(stderr, "bounded elastic: refusing to evict expert without RAM copy\n");
+                    return false;
+                }
+                if (bounded_hot_move) {
+                    // Only two protected experts, both with immutable RAM backing, may trade
+                    // a donor slot for an active loan slot. Never touch core ownership.
+                    if (kvg.original_owner[(size_t)kvg.lo] != oi ||
+                        !kvg.protected_expert[(size_t)oi]) return false;
+                    for (auto it = cold.end(); it != cold.begin();) {
+                        --it;
+                        if (it->first >= heat(oi)) break;
+                        const int32_t v = it->second;
+                        const int32_t vs = host_res[(size_t)v];
+                        if (v / g.n_expert != layer || vs < kvg.top || vs >= xcache.slots() ||
+                            !kvg.protected_expert[(size_t)v] ||
+                            kvg.original_owner[(size_t)vs] != v ||
+                            !src.has_resident(layer, v % g.n_expert)) continue;
+                        const size_t bytes = (size_t)lay.blob_bytes(layer);
+                        if (xcache.slot_offset(vs + 1) - xcache.slot_offset(vs) < bytes ||
+                            cudaMemcpy(xcache.device_slot(vs), xcache.device_slot((int32_t)kvg.lo),
+                                       bytes, cudaMemcpyDeviceToDevice) != cudaSuccess) return false;
+                        // The cold expert will be restored in the donor slot when it returns.
+                        // The loan path already follows host_res, not the initial profile.
+                        std::swap(kvg.original_owner[(size_t)kvg.lo], kvg.original_owner[(size_t)vs]);
+                        host_res[(size_t)oi] = vs;
+                        host_res[(size_t)v] = strata::core::kNotResident;
+                        owner[(size_t)vs] = oi;
+                        vi = v;
+                        ++moved;
+                        if (bounded_verify_moves) verified_moves.emplace_back(oi, vs);
+                        cold.erase(it);
+                        break;
+                    }
+                } else if (!bounded_elastic && !cold.empty() && cold.back().first < heat(oi)) {
                     vi = cold.back().second;
                     const int32_t vs = host_res[(size_t) vi];
                     if (xcache.slot_offset(vs + 1) - xcache.slot_offset(vs) < lay.blob_bytes(layer) ||
@@ -9071,6 +9298,21 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata: moving experts for the K/V failed: %s\n", cudaGetErrorString(cudaGetLastError()));
             return false;
         }
+        if (bounded_verify_moves && !verified_moves.empty()) {
+            std::vector<uint8_t> readback;
+            for (const auto& [i, slot] : verified_moves) {
+                const int64_t l = i / g.n_expert, e = i % g.n_expert;
+                const size_t bytes = (size_t)lay.blob_bytes(l);
+                const uint8_t* b = src.resident_blob(l, e);
+                readback.resize(bytes);
+                if (!b || cudaMemcpy(readback.data(), xcache.device_slot(slot), bytes, cudaMemcpyDeviceToHost) != cudaSuccess ||
+                    std::memcmp(readback.data(), b, bytes) != 0) {
+                    std::fprintf(stderr, "bounded elastic: hot move weight mismatch\n");
+                    return false;
+                }
+            }
+            std::fprintf(stderr, "bounded elastic: byte-verified %zu hot migrations\n", verified_moves.size());
+        }
         {
             const int64_t c0 = (int64_t) ((xcache.slot_offset(kvg.lo) + G - 1) / G);
             const int64_t c1 = (int64_t) (xcache.slot_offset(kvg.top) / G);
@@ -9081,6 +9323,10 @@ int main(int argc, char** argv) {
         if (gave > 0 &&
             cudaMemcpy(d_res, host_res.data(), host_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
             std::fprintf(stderr, "strata: the residency table upload failed: %s\n", cudaGetErrorString(cudaGetLastError()));
+            return false;
+        }
+        if (bounded_elastic && (int64_t)kvg.spare.size() < need) {
+            std::fprintf(stderr, "bounded elastic: donor budget exhausted; refusing fresh VRAM allocation\n");
             return false;
         }
         int64_t fresh = 0;
@@ -9112,8 +9358,11 @@ int main(int argc, char** argv) {
         // size is grown again (its experts shuffled again) after every short request in between: the K/V keeps the
         // longest parked conversation's cells while it is parked
         const int64_t want = std::max<int64_t>(cells, hold);
-        const int64_t target = std::max<int64_t>(kvg.step, (want + kvg.step - 1) / kvg.step * kvg.step);
+        const int64_t target = std::min<int64_t>(o.max_context,
+            std::max<int64_t>(bounded_elastic ? kvg.min_cells : kvg.step,
+                              (want + kvg.step - 1) / kvg.step * kvg.step));
         if (kvg.cells < target + 2 * kvg.step || kvg.lo >= kvg.top) return true;
+        if (bounded_elastic && cudaDeviceSynchronize() != cudaSuccess) return false;
         strata::core::qsa_kv_elastic_shrink(target, [&](strata::core::VmmChunk h) { kvg.spare.push_back(h); });
         kvg.cells = strata::core::qsa_kv_elastic_cells();
         strata::core::VmmRange& r = *xcache.vmm_range();
@@ -9146,11 +9395,22 @@ int main(int argc, char** argv) {
         size_t pi = 0;
         for (int64_t s = lo0; s < kvg.lo; ++s) {
             const uint64_t room = xcache.slot_offset(s + 1) - xcache.slot_offset(s);
+            if (bounded_elastic) {
+                const int32_t i = kvg.original_owner[(size_t)s];
+                if (i < 0 || host_res[(size_t)i] >= 0) return false;
+                const int64_t l = i / g.n_expert, e = i % g.n_expert;
+                const uint8_t* b = src.resident_blob(l, e);
+                if (!b || lay.blob_bytes(l) > room ||
+                    cudaMemcpyAsync(xcache.device_slot((int32_t)s), b, (size_t)lay.blob_bytes(l),
+                                    cudaMemcpyHostToDevice, nullptr) != cudaSuccess) return false;
+                filled.emplace_back((size_t)i, (int32_t)s);
+                continue;
+            }
             for (; pi < profile.size(); ++pi) {
                 const int32_t l = profile[pi].first, e = profile[pi].second;
                 const size_t i = (size_t) l * (size_t) g.n_expert + (size_t) e;
                 if (host_res[i] >= 0 || lay.blob_bytes(l) > room) continue;
-                const uint8_t* b = srcp->blob_stable(l, e);
+                const uint8_t* b = bounded_elastic ? src.resident_blob(l, e) : srcp->blob_stable(l, e);
                 if (b == nullptr) continue;
                 cudaMemcpyAsync(xcache.device_slot((int32_t) s), b, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice,
                                 nullptr);
@@ -9163,12 +9423,36 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata: refilling the expert cache failed: %s\n", cudaGetErrorString(cudaGetLastError()));
             return false;
         }
+        if (bounded_elastic && (int64_t)filled.size() != kvg.lo - lo0) {
+            std::fprintf(stderr, "bounded elastic: refill could not restore every donated slot from RAM\n");
+            return false;
+        }
+        if (bounded_verify_moves) {
+            std::vector<uint8_t> readback;
+            for (const auto& [i, slot] : filled) {
+                const int64_t l = i / g.n_expert, e = i % g.n_expert;
+                const size_t bytes = (size_t)lay.blob_bytes(l);
+                const uint8_t* b = src.resident_blob(l, e);
+                readback.resize(bytes);
+                if (!b || cudaMemcpy(readback.data(), xcache.device_slot(slot), bytes, cudaMemcpyDeviceToHost) != cudaSuccess ||
+                    std::memcmp(readback.data(), b, bytes) != 0) {
+                    std::fprintf(stderr, "bounded elastic: selftest weight mismatch expert=%zu slot=%d\n", i, slot);
+                    return false;
+                }
+            }
+            std::fprintf(stderr, "bounded elastic: selftest byte-verified %zu restored expert slots\n", filled.size());
+        }
         for (const auto& [i, s] : filled) host_res[i] = s;
         kvg.refilled += (int64_t) filled.size();
         // res_put waits for its copy: the next reader can be a verify window (a non-blocking stream) right away
         if (res_put(d_res) != cudaSuccess) return false;
         for (const strata::core::VmmChunk h : kvg.spare) strata::core::vmm_chunk_free(h);   // new ones, if any
         kvg.spare.clear();
+        if (bounded_elastic && (kvg.cells < kvg.min_cells ||
+            strata::core::qsa_kv_elastic_need(o.max_context) > kvg_available())) {
+            std::fprintf(stderr, "bounded elastic: trim violated capacity invariant\n");
+            return false;
+        }
         ++kvg.trims;
         std::fprintf(stderr, "strata: K/V trimmed to %lld cells; %lld slots back to the expert cache, refilled from "
                              "the profile\n", (long long) kvg.cells, (long long) (kvg.lo - lo0));
@@ -9233,6 +9517,14 @@ int main(int argc, char** argv) {
             int64_t chunk = o.prefill_chunk;
             const int64_t k = plan_lend(chunk);
             if (k > 0) lend_from = xcache.slots() - k;
+        }
+        if (bounded_elastic) {
+            const char* v = std::getenv("STRATA_BOUNDED_ELASTIC_SLOTS");
+            const int64_t extra = v ? std::atoll(v) : 1800;
+            if (extra <= 0 || extra >= xcache.slots() - 128) return 2;
+            lend_from = std::max<int64_t>(128, (lend_from >= 0 ? lend_from : xcache.slots()) - extra);
+            std::fprintf(stderr, "bounded elastic: pre-backing GPU slots from %lld for KV growth and prompt loan\n",
+                         (long long)lend_from);
         }
         // a layer split: the experts every later stage's cache holds are left out of the RAM copy, as CUDA0's are
         // (with them the copy keeps no lend region: pin_cache_complement turns the loan off)
@@ -9322,6 +9614,10 @@ int main(int argc, char** argv) {
         bool resident_ok = src.pin_cache_complement(xcache, err, o.resident_pin, stage_pairs, lend_from,
                                                     o.resident_headroom, o.resident_budget, &rank_all);
         std::string whole_err;
+        if (bounded_elastic && (!resident_ok || src.resident_lent_slots() < xcache.slots() - lend_from)) {
+            std::fprintf(stderr, "bounded elastic: complete backed donor band does not fit RAM (%s)\n", err.c_str());
+            return 1;
+        }
         if (!resident_ok && o.resident_soft) {
             // #467: the whole complement does not fit - keep what does, the hottest by the profile, through the #403
             // budget path (sized by available memory) instead of none: the misses outside it read the same file bytes
@@ -10285,6 +10581,22 @@ int main(int argc, char** argv) {
             }
         }
         kvg_start(borrow != nullptr ? (int64_t) lend_first : xcache.slots());
+        if (bounded_selftest) {
+            for (int cycle = 1; cycle <= 3; ++cycle) {
+                if (!kvg_ensure(o.max_context, [] { cudaDeviceSynchronize(); }) ||
+                    strata::core::qsa_kv_elastic_need(o.max_context) != 0 ||
+                    kvg.cells < o.max_context) return 1;
+                const int64_t grown = kvg.top - kvg.lo;
+                if (!kvg_trim(cycle == 2 ? 32 : 78993, 0) ||
+                    kvg.cells < kvg.min_cells || kvg.lo != kvg.top) return 1;
+                // Device route table must match the host's published residency.
+                std::vector<int32_t> tbl(host_res.size());
+                if (cudaMemcpy(tbl.data(), d_res, tbl.size() * sizeof(int32_t), cudaMemcpyDeviceToHost) != cudaSuccess ||
+                    tbl != host_res) return 1;
+                std::fprintf(stderr, "bounded elastic: selftest cycle=%d full=%lld donated=%lld trim=%lld route_table=match\n",
+                             cycle, (long long)o.max_context, (long long)grown, (long long)kvg.cells);
+            }
+        }
         // the penalty-history buffer: one row per verify-window row (`penalty_rows`), each the last
         // `penalty_last_n` tokens that row's pick follows, -1 padded in front.  Allocated once at the cap for
         // the widest window; a request without penalties gets a null buffer and takes the byte-for-byte
@@ -11225,6 +11537,46 @@ int main(int argc, char** argv) {
                 while (!admit() && conversations.size() > 0 && evicted < conversations.slots() &&
                        conversations.evict_oldest())
                     ++evicted;
+                if (!admit() && bounded_elastic && fallback_target > 0 && n_st == 0 && !multi_gpu) {
+                    // Try only an existing, validated checkpoint. Do not mutate the live GPU state.
+                    reuse = {}; // release stale retained storage before taking the new memory reading
+                    std::vector<const ConvCheckpoint*> choices;
+                    for (const auto& cp : checks)
+                        if (cp.ids.size() >= (size_t)o.conversation_cache_min_tokens &&
+                            cp.ids.size() < live.size() && cp.imgs.empty() && live_imgs.empty() &&
+                            std::equal(cp.ids.begin(), cp.ids.end(), live.begin()))
+                            choices.push_back(&cp);
+                    std::sort(choices.begin(), choices.end(), [](auto a, auto b) { return a->ids.size() > b->ids.size(); });
+                    for (const auto* cp : choices) {
+                        const std::vector<ConvCheckpoint> none;
+                        const strata::core::ConversationView prefix{cp->ids, cp->imgs, none, cvec_cached};
+                        size_t need = 0;
+                        std::string e;
+                        if (!strata::core::conversation_snapshot_bytes(prefix, ss, g, draft0, need, e)) continue;
+                        // The estimate includes a live checkpoint; add a margin for metadata and capture overhead.
+                        constexpr size_t margin = 128ull << 20;
+                        if (need > SIZE_MAX - margin) continue;
+                        const auto m = strata::core::sample_host_memory();
+                        if (!strata::core::conversation_memory_admit(m ? std::optional<uint64_t>(m->available) : std::nullopt,
+                                                                      need + margin, floor)) continue;
+                        if (!conversations.make_room(need + margin, held)) continue;
+                        strata::core::SavedConversation image;
+                        if (!strata::core::conversation_snapshot_save_prefix(image, *cp, ss, g, draft0, cvec_cached, e)) {
+                            std::fprintf(stderr, "bounded elastic: prefix snapshot failed: %s\n", e.c_str());
+                            continue;
+                        }
+                        const auto after = strata::core::sample_host_memory();
+                        if (!strata::core::conversation_memory_admit(after ? std::optional<uint64_t>(after->available) : std::nullopt, 0, floor)) continue;
+                        const size_t bytes = image.bytes();
+                        if (conversations.put(std::move(image), held)) {
+                            std::fprintf(stderr, "bounded elastic: parked prefix %zu of %zu tokens, %zu MiB (RAM fallback)\n",
+                                         cp->ids.size(), live.size(), bytes >> 20);
+                            return true;
+                        }
+                    }
+                    std::fprintf(stderr, "bounded elastic: no prefix fit the RAM budget; skip parking\n");
+                    return true;
+                }
                 if (!admit()) {
                     std::fprintf(stderr, "strata serve: conversation cache: skip parking (physical RAM admission; need %zu MiB plus %lld MiB floor, %s; evicted %zu, %zu still parked)\n",
                                  additional >> 20, (long long) o.conversation_cache_min_free_mib, ram_note(mem).c_str(),
@@ -11500,6 +11852,20 @@ int main(int argc, char** argv) {
                     }
                 std::vector<int64_t> lens;
                 for (const ConvCheckpoint& k : checks) lens.push_back((int64_t) k.ids.size());
+                // Preserve one intermediate checkpoint, without marking the parked entry pinned.
+                if (bounded_elastic && fallback_target > 0 && o.prompt_cache >= 4 && !multi_gpu) {
+                    size_t mid = checks.size();
+                    for (size_t i = 1; i < checks.size(); ++i)
+                        if (lens[i] <= fallback_target && lens[i] >= fallback_target / 2 &&
+                            (mid == checks.size() || lens[i] > lens[mid])) mid = i;
+                    if (mid < checks.size()) {
+                        if (!pin_flags) {
+                            pin_flags.reset(new bool[checks.size()]);
+                            for (size_t i = 0; i < checks.size(); ++i) pin_flags[i] = checks[i].pinned;
+                        }
+                        pin_flags[mid] = true;
+                    }
+                }
                 const size_t victim = o.prompt_cache_spread
                     ? strata::program::conv_cache::spread_victim(lens.data(), stamps.data(), stamps.size(),
                                                                  o.prompt_cache, tail_flags.get(), pin_flags.get())
@@ -12214,6 +12580,12 @@ int main(int argc, char** argv) {
                 const int32_t* r = host_res.data() + l * g.n_expert;
                 const int32_t* r1 = tp2 ? host_res1.data() + l * g.n_expert : nullptr;   // tp2: card 1's table
                 for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
+                    if (bounded_elastic) {
+                        const size_t i = (size_t)l * g.n_expert + e;
+                        if (kvg.protected_expert[i] || r[e] >= kvg.floor) continue;
+                        if (r[e] < 0 && !src.has_resident(l, e)) continue;
+                        if (r[e] >= 0 && src.has_resident(l, e)) continue;
+                    }
                     if (r[e] < 0 && (r1 == nullptr || r1[e] < 0)) {
                         if (u[e] >= adapt_min_use() && !(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e)) cand.emplace_back(u[e], e);
                     } else if (r[e] >= 0) vict.emplace_back(u[e], e);
@@ -13290,6 +13662,51 @@ int main(int argc, char** argv) {
         // [claude] planner rev 5 apply (review 13): with --planner the engine reads the pack's canned start prompts BEFORE it says
         // READY - injected into its own command queue (8 GEN lines: 64 tokens each, no checkpoint, the pack's forced limit, PLAN_PROBE),
         // their output to /dev/null - then derives, applies, and only then prints READY.  The server sees one READY, later.
+        // -1: passed; -2: unavailable measurement; >=0: maximum slots for a fresh retry.
+        auto startup_vram_check = [&](const char* phase) -> int64_t {
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+            if (!physical_startup_budget || cudaDeviceSynchronize() != cudaSuccess) return -2;
+            strata::core::StartupVramReading r{};
+            int64_t deficit = INT64_MIN;
+            const uint64_t target = (uint64_t)o.vram_reserve_mib << 20;
+            for (int i = 0; i < 2; ++i) {
+                if (i) std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                if (!strata::core::read_startup_vram(r) || !strata::core::startup_vram_valid(r)) return -2;
+                const int64_t physical = (int64_t)strata::core::vram_sub(r.total,r.dedicated_used);
+                const bool sample_ok = strata::core::startup_vram_satisfied(r,target);
+                deficit = std::max(deficit, strata::core::startup_vram_deficit(r,target));
+                std::fprintf(stderr, "startup VRAM [%s sample %d]: physical free=%lld MiB, target=%d MiB, "
+                    "DXGI budget=%llu MiB usage=%llu MiB, slots=%lld, result=%s\n",
+                    phase, i+1, (long long)(physical>>20), o.vram_reserve_mib,
+                    (unsigned long long)(r.budget>>20), (unsigned long long)(r.process_usage>>20),
+                    (long long)xcache.slots(), sample_ok ? "PASS" : "REPLAN_REQUIRED");
+            }
+            if (deficit <= 0) return -1;
+            if (!sized_slots.empty() && (int64_t)sized_slots.size() == xcache.slots()) {
+                std::vector<int64_t> strides;
+                strides.reserve(sized_slots.size());
+                for (const int64_t b : sized_slots)
+                    strides.push_back(strata::core::ExpertCache::slot_stride(b, slot_guard));
+                return strata::core::startup_vram_sized_retry_cap(strides, deficit);
+            }
+            const int64_t blob = (int64_t)strata::kernels::cpu::expert_layout().max_blob;
+            return strata::core::startup_vram_retry_cap(xcache.slots(), blob, deficit);
+#else
+            (void)phase; return -2;
+#endif
+        };
+        if (physical_startup_budget) {
+            const int64_t cap = startup_vram_check("pre-READY");
+            if (cap >= 0) {
+                std::printf("INFO startup_vram_replan_slots=%lld\n", (long long)cap);
+                std::fflush(stdout);
+                return 2;
+            }
+            if (cap != -1) return 2;
+            std::printf("INFO startup_vram_active=1\n");
+            std::fflush(stdout);
+        }
+        bool startup_vram_postwarm_done = false;
         char ready_buf[64];
         std::snprintf(ready_buf, sizeof ready_buf, "READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP
         // [claude] planner9 (results/planner-20261112/next/q4r1/tau/design-planner9.md, fix 1): the start-up loan was sized with the
@@ -14517,6 +14934,21 @@ int main(int argc, char** argv) {
                                  (int) std::count_if(pg.begin(), pg.end(), [](const PGroup& G) { return G.inflight; }));
                 continue;
             }
+            if (line == "STARTUP_VRAM_CHECK") {
+                if (!physical_startup_budget || startup_vram_postwarm_done || batch_on()) {
+                    std::printf("ERR startup VRAM check unavailable or already completed\n");
+                } else {
+                    startup_vram_postwarm_done = true;
+                    adapt_quiesce();
+                    late_apply(true);
+                    const int64_t cap = startup_vram_check("post-warmup");
+                    if (cap == -1) std::printf("STARTUP_VRAM PASS\n");
+                    else if (cap >= 0) std::printf("STARTUP_VRAM REPLAN %lld\n", (long long)cap);
+                    else std::printf("ERR startup VRAM measurement unavailable\n");
+                }
+                std::fflush(stdout);
+                continue;
+            }
             if (line.rfind("VRAM", 0) == 0) {   // #533 (above): between requests, not a request
                 std::string verr;
                 if (batch_on()) verr = "VRAM: not while batch slots are decoding";
@@ -14843,6 +15275,7 @@ int main(int argc, char** argv) {
             // parked after it.  It still resumes from a checkpoint it matches, and still saves the system-prompt root
             // when that reaches --prompt-cache-root.  Absent = checkpointed as before.
             int req_ckpt = 1;
+            int64_t req_internal_continue = 0;
             // pin=N: the first N prompt tokens are a shared read-only prefix (a long document that many short queries
             // follow).  The prompt is read in two parts at N, the checkpoint there is PINNED (retention never evicts it,
             // a parked conversation holding it stays parked) and a later request that resumes from it does not park the
@@ -14878,6 +15311,7 @@ int main(int argc, char** argv) {
                     if (key == "logit_bias") { req_bias_text = tok.substr(eq + 1); req_bias_present = true; }
                     else if (key == "cvec") req_cvec = std::atoi(tok.c_str() + eq + 1);
                     else if (key == "ckpt") req_ckpt = std::atoi(tok.c_str() + eq + 1) != 0;
+                    else if (key == "internal_continue") req_internal_continue = std::max<long long>(0, std::atoll(tok.c_str() + eq + 1));
                     else if (key == "pin") req_pin = std::max<long long>(0, std::atoll(tok.c_str() + eq + 1));
                     else if (key == "hold") {
                         char* he = nullptr;
@@ -15066,6 +15500,17 @@ int main(int argc, char** argv) {
                 begin_before[(size_t) r] = remote_experts[(size_t) r].ms_begin();
                 wait_before[(size_t) r] = remote_experts[(size_t) r].ms_wait();
             }
+            // The frontend marks only an append within the same admitted API request.
+            // Verify the previous prompt itself, not the speculative/cancelled tail, before replacing cur.
+            // This is a cache policy hint only: never change checkpoint selection or reuse validity.
+            static const bool internal_continue_enabled = [] {
+                const char* v = std::getenv("STRATA_INTERNAL_CONTINUATION_CACHE");
+                return !v || std::atoi(v) != 0;
+            }();
+            const bool internal_prefix_matches = internal_continue_enabled && req_internal_continue > 0 &&
+                (size_t)req_internal_continue == cur.size() && cur.size() < ids.size() &&
+                cur.size() <= live.size() && std::equal(cur.begin(), cur.end(), ids.begin()) &&
+                std::equal(cur.begin(), cur.end(), live.begin());
             cur = ids;
             const Clock::time_point r0 = Clock::now();
             const int64_t streamed0 = sp.chain_experts_streamed();   // the DONE line's experts_streamed= is the difference
@@ -15100,7 +15545,9 @@ int main(int argc, char** argv) {
             auto kv_quiesce = [&] { adapt_quiesce(); late_apply(true); };
             if (kvg.on) {   // the elastic K/V: this prompt's cells (it gives back what it does not need below)
                 // a failed growth may leave the tier half-changed: the engine stops (as for any CUDA failure)
-                if (!kvg_ensure(n + 256, kv_quiesce)) {
+                const int64_t bounded_cells = bounded_elastic ?
+                    std::min<int64_t>(o.max_context, n + std::max<int64_t>(256, std::min<int64_t>(max_new, bounded_budget_cap) + 64)) : n + 256;
+                if (!kvg_ensure(bounded_cells, kv_quiesce)) {
                     std::printf("ERR the K/V cannot grow to this prompt: no VRAM is left\n");
                     std::fflush(stdout);
                     return 1;
@@ -15307,6 +15754,12 @@ int main(int argc, char** argv) {
                                          : 0;
             const bool park_worth = o.conversation_cache_park_gain <= 0 || park_held == 0 ||
                                     (int64_t) live.size() >= (int64_t) park_held + o.conversation_cache_park_gain;
+            const bool internal_append = internal_prefix_matches && live_ok && req_ckpt &&
+                want_cvec == cvec_cached && req_imgs.empty() && live_imgs.empty() &&
+                bs.empty() && stages.empty() && !incoming && !borrow && slot_source < 0 && resume > 0;
+            if (internal_append && !from_live && !pin_sibling && park_worth)
+                std::fprintf(stderr, "strata serve: conversation cache: skip parking transient internal continuation (%zu live tokens, %lld previous prompt, %lld resume)\n",
+                             live.size(), (long long)req_internal_continue, (long long)resume);
             if (borrow && !pin_sibling && park_worth) {
                 conversations.guard(parked.serial);   // parking the outgoing conversation must not evict the donor
                 const bool parked_ok = park_current(0);
@@ -15329,7 +15782,7 @@ int main(int argc, char** argv) {
                         return 1;
                     }
                 }
-            } else if ((!from_live || incoming || slot_source >= 0) && !pin_sibling && park_worth &&
+            } else if ((!from_live || incoming || slot_source >= 0) && !pin_sibling && !internal_append && park_worth &&
                        !park_current(incoming ? incoming->bytes() : 0)) {
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
@@ -15502,7 +15955,9 @@ int main(int argc, char** argv) {
                 kv_quiesce();
                 // STRATA_KV_GROW_HOLD=1 (opt-in): keep the K/V as long as the longest parked conversation; default: trim to this request alone, as 0.1.40
                 static const bool hold_on = [] { const char* v = std::getenv("STRATA_KV_GROW_HOLD"); return v != nullptr && std::atoi(v) != 0; }();
-                if (!kvg_trim(n + 256, hold_on ? conversations.longest_tokens() + 256 : 0)) {
+                const int64_t bounded_cells = bounded_elastic ?
+                    std::min<int64_t>(o.max_context, n + std::max<int64_t>(256, std::min<int64_t>(max_new, bounded_budget_cap) + 64)) : n + 256;
+                if (!kvg_trim(bounded_cells, hold_on ? conversations.longest_tokens() + 256 : 0)) {
                     std::printf("ERR the K/V could not give its VRAM back to the expert cache\n");
                     std::fflush(stdout);
                     return 1;
@@ -18326,7 +18781,7 @@ int main(int argc, char** argv) {
                     const char* e = std::getenv("STRATA_RAM_ADAPT");
                     return e != nullptr ? std::max(0, std::atoi(e)) : 0;
                 }();
-                if (ram_adapt_n > 0 && ram_adapt2.on && !first_window && !drive.d.usage.empty() && pending.empty() &&
+                if (!bounded_elastic && ram_adapt_n > 0 && ram_adapt2.on && !first_window && !drive.d.usage.empty() && pending.empty() &&
                     (!ajob || astate == AState::Idle) && src.complement_ready() && !multi_gpu && !peer.valid() &&
                     !remote_opt && o.batch == 0) {
                     // 149-prefetch STRATA_RAM_ADAPT2=1: install the promotions whose reads have landed (window boundary:
@@ -18399,7 +18854,7 @@ int main(int argc, char** argv) {
                         if (src.ram_stage(x.layer, x.in, x.out)) ++staged_n;
                     }
                 } else
-                if (ram_adapt_n > 0 && !first_window && !drive.d.usage.empty() && pending.empty() &&
+                if (!bounded_elastic && ram_adapt_n > 0 && !first_window && !drive.d.usage.empty() && pending.empty() &&
                     (!ajob || astate == AState::Idle) && src.complement_ready() && !multi_gpu && !peer.valid() &&
                     !remote_opt && o.batch == 0) {
                     constexpr float kRamAdaptRouted = 2.0f, kRamAdaptUnused = 0.5f;

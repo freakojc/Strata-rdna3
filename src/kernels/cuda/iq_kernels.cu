@@ -771,9 +771,9 @@ template<> struct Fmt<146> { static constexpr int qk = 128, ipb = 8, step = 4;
 #endif
 // Q5_K / Q6_K downs: Qwen3.6-35B-A3B (FF 512, whole 256-blocks per row); Flash-Next's FF 640 never selects them
 #ifdef STRATA_Q6K_EXPERTS
-#define STRATA_D_FMTS(X) X(20) X(23) X(42) X(7) X(6) X(2) X(3) X(8) X(13) X(14) X(40) X(144) X(146)
+#define STRATA_D_FMTS(X) X(16) X(17) X(18) X(21) X(22) X(20) X(23) X(42) X(7) X(6) X(2) X(3) X(8) X(12) X(13) X(14) X(40) X(144) X(146)
 #else
-#define STRATA_D_FMTS(X) X(20) X(23) X(42) X(7) X(6) X(2) X(3) X(8) X(13) X(40) X(144) X(146)
+#define STRATA_D_FMTS(X) X(16) X(17) X(18) X(21) X(22) X(20) X(23) X(42) X(7) X(6) X(2) X(3) X(8) X(12) X(13) X(40) X(144) X(146)
 #endif
 #define STRATA_MMVQ_FMTS(X) X(16) X(17) X(18) X(20) X(21) X(22) X(23) X(29) X(42) X(12) X(13) X(7) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(146)
 template<> struct Fmt<40> { static constexpr int qk = 64, ipb = 2, step = 4;     // NVFP4: 2 calls of 32 values
@@ -1631,7 +1631,7 @@ __device__ __forceinline__ void row_dot_160_sub8(const uint8_t* row, const block
 
 // 147-verify: row_dot_80_sub16 for two rows (a gate row and its up row) at once, both rows' weight loads of a step issued
 // before either is applied; each row's sums are row_dot_80_sub16's, in its order (the same bits).
-template<int TY, int NC, bool EXACT_N = false, bool STAGE_GRID = false>
+template<int TY, int NC, bool EXACT_N = false, bool STAGE_GRID = false, int DOTS = 80>
 __device__ __forceinline__ void row_dot2_80_sub16(const uint8_t* ra, const uint8_t* rb, const block_q8_1* x, const int (&off)[NC],
                                                   int n, int t, float (&sa)[NC], float (&sb)[NC],
                                                   const uint32_t* __restrict__ s_grid = nullptr) {
@@ -1639,7 +1639,7 @@ __device__ __forceinline__ void row_dot2_80_sub16(const uint8_t* ra, const uint8
     using S = Split<TY>;
 #pragma unroll
     for (int c = 0; c < NC; ++c) { sa[c] = 0.0f; sb[c] = 0.0f; }
-    for (int k = t; k < 80; k += 32) {
+    for (int k = t; k < DOTS; k += 32) {
         const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
         const typename S::W wa = S::template load<STAGE_GRID>(ra, kbx, iqs, s_grid);
         const typename S::W wb = S::template load<STAGE_GRID>(rb, kbx, iqs, s_grid);
@@ -1653,7 +1653,7 @@ __device__ __forceinline__ void row_dot2_80_sub16(const uint8_t* ra, const uint8
     float a16[NC], b16[NC];
 #pragma unroll
     for (int c = 0; c < NC; ++c) { a16[c] = 0.0f; b16[c] = 0.0f; }
-    for (int k = t + 16; k < 64; k += 32) {
+    for (int k = t + 16; k < DOTS; k += 32) {
         const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
         const typename S::W wa = S::template load<STAGE_GRID>(ra, kbx, iqs, s_grid);
         const typename S::W wb = S::template load<STAGE_GRID>(rb, kbx, iqs, s_grid);
@@ -2114,6 +2114,37 @@ __global__ void __launch_bounds__(256) native_down_kernel(const unsigned long lo
         for (int e = e0; e < e1; ++e) {
             const float s = row_dot<TD>(wr, hq + (size_t) e * hb, nb, lane);
             if (lane == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = s * sd;
+        }
+    }
+}
+
+// GSQ 512-wide down: each half-wave owns one output row. Preserve the
+// original 32-lane tree (upper 16 lanes are zero), reuse decoded weights
+// over the entries of a routed expert. No storage/activation quant changes.
+template<int TD>
+__global__ void __launch_bounds__(256) gsq_down16_kernel(
+    const unsigned long long* __restrict__ grp_ptr,
+    const int32_t* __restrict__ grp_start, const int32_t* __restrict__ n_groups,
+    const int32_t* __restrict__ ent_dst, const block_q8_1* __restrict__ hq,
+    NativeExpertLayout L, float* __restrict__ out) {
+    using F=Fmt<TD>; using S=Split<TD>;
+    static_assert(F::qk==256 && F::ipb==8, "GSQ down geometry");
+    const int t=threadIdx.x & 15, r=blockIdx.x*16+(threadIdx.x>>4);
+    const int ng=*n_groups;
+    // Host admission requires H2048/FF512, so no partial row block.
+    for (int g=blockIdx.y;g<ng;g+=gridDim.y) {
+        const uint8_t* blob=(const uint8_t*)grp_ptr[g];
+        const uint8_t* row=blob+L.down_off+(size_t)r*L.d_row;
+        const int kbx=t/8, iqs=F::step*(t%8);
+        const typename S::W w=S::template load<false>(row,kbx,iqs,nullptr);
+        const int e0=grp_start[g],e1=grp_start[g+1];
+        for(int e=e0;e<e1;++e) {
+            float v=0.0f;
+            v+=S::apply(w,hq+(size_t)e*16+kbx*8,iqs);
+            v=__fadd_rn(v,0.0f);
+#pragma unroll
+            for(int o=8;o>0;o>>=1) v+=__shfl_xor_sync(0xffffffffu,v,o);
+            if(t==0) out[(size_t)ent_dst[e]*2048+r]=v;
         }
     }
 }
@@ -2763,7 +2794,7 @@ __global__ void __launch_bounds__(256) swiglu_q8_1_entries_kernel(const float* _
 // of those columns.  Every value is the separate kernels': the dots are the same calls, gate and up are the same floats
 // (written to memory before), the product is rounded on its own as in swiglu_q8_1_entries_kernel, and q8_1_store is the
 // same.  It saves the gate/up round trip through memory and one launch per layer.
-template<int TG, bool STAGE_GRID>
+template<int TG, bool STAGE_GRID, int DOTS = 80>
 __global__ void __launch_bounds__(512) native_gu_swiglu_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                                const int32_t* __restrict__ grp_start,
                                                                const int32_t* __restrict__ n_groups,
@@ -2790,26 +2821,26 @@ __global__ void __launch_bounds__(512) native_gu_swiglu_kernel(const unsigned lo
             const int n = min(GRP_NC, e1 - e);
             float gv[GRP_NC], uv[GRP_NC];
             if (n == 1) {
-                const int off1[1] = { ent_tok[e] * 80 };
+                const int off1[1] = { ent_tok[e] * DOTS };
                 float a1[1], b1[1];
-                row_dot2_80_sub16<TG, 1, true, STAGE_GRID>(blob + g_off, blob + u_off, xq, off1, 1, t, a1, b1, s_grid);
+                row_dot2_80_sub16<TG, 1, true, STAGE_GRID, DOTS>(blob + g_off, blob + u_off, xq, off1, 1, t, a1, b1, s_grid);
                 gv[0] = a1[0]; uv[0] = b1[0];
             } else if (n == 2) {
-                const int off2[2] = { ent_tok[e] * 80, ent_tok[e + 1] * 80 };
+                const int off2[2] = { ent_tok[e] * DOTS, ent_tok[e + 1] * DOTS };
                 float a2[2], b2[2];
-                row_dot2_80_sub16<TG, 2, true, STAGE_GRID>(blob + g_off, blob + u_off, xq, off2, 2, t, a2, b2, s_grid);
+                row_dot2_80_sub16<TG, 2, true, STAGE_GRID, DOTS>(blob + g_off, blob + u_off, xq, off2, 2, t, a2, b2, s_grid);
 #pragma unroll
                 for (int c = 0; c < 2; ++c) { gv[c] = a2[c]; uv[c] = b2[c]; }
             } else if (n == 3) {
-                const int off3[3] = { ent_tok[e] * 80, ent_tok[e + 1] * 80, ent_tok[e + 2] * 80 };
+                const int off3[3] = { ent_tok[e] * DOTS, ent_tok[e + 1] * DOTS, ent_tok[e + 2] * DOTS };
                 float a3[3], b3[3];
-                row_dot2_80_sub16<TG, 3, true, STAGE_GRID>(blob + g_off, blob + u_off, xq, off3, 3, t, a3, b3, s_grid);
+                row_dot2_80_sub16<TG, 3, true, STAGE_GRID, DOTS>(blob + g_off, blob + u_off, xq, off3, 3, t, a3, b3, s_grid);
 #pragma unroll
                 for (int c = 0; c < 3; ++c) { gv[c] = a3[c]; uv[c] = b3[c]; }
             } else {
-                const int off4[4] = { ent_tok[e] * 80, ent_tok[e + 1] * 80, ent_tok[e + 2] * 80, ent_tok[e + 3] * 80 };
+                const int off4[4] = { ent_tok[e] * DOTS, ent_tok[e + 1] * DOTS, ent_tok[e + 2] * DOTS, ent_tok[e + 3] * DOTS };
                 float a4[4], b4[4];
-                row_dot2_80_sub16<TG, 4, true, STAGE_GRID>(blob + g_off, blob + u_off, xq, off4, 4, t, a4, b4, s_grid);
+                row_dot2_80_sub16<TG, 4, true, STAGE_GRID, DOTS>(blob + g_off, blob + u_off, xq, off4, 4, t, a4, b4, s_grid);
 #pragma unroll
                 for (int c = 0; c < 4; ++c) { gv[c] = a4[c]; uv[c] = b4[c]; }
             }
@@ -5003,7 +5034,10 @@ template<int TD>
 void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
                  const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq, const NativeExpertLayout& L,
                  float* out) {
-    if constexpr (!kSplit<TD>) native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+    // First GSQ compatibility path: use the geometry-generic row kernel, not the tuned 640-wide layout.
+    if constexpr (TD == 16 || TD == 17 || TD == 18 || TD == 21 || TD == 22)
+        native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+    else if constexpr (!kSplit<TD>) native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     else if (g_old_kernels || split_off<TD>()) native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     else if constexpr (kTqType<TD>) {   // the trellis down types: the codebook staged where tq_stage_on() or tq_sub8_on()
         if (tq_stage_on() || tq_sub8_on()) {
@@ -5174,6 +5208,9 @@ const float* hadamard_device_signs(const float* host, int width) {
 }
 
 bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff) noexcept {
+    // GSQ-RCO: low-bit IQ down rows are enabled only for the validated q4_lite shape.
+    if ((d_type == 16 || d_type == 17 || d_type == 18 || d_type == 21 || d_type == 22) &&
+        (n_embd != 2048 || n_ff != 512)) return false;
     const int qg = gu_qk(gu_type), qd = d_qk(d_type);
     // a type without row bytes would make every row (and the up/down offsets) 0: refused, not run wrong
     return qg > 0 && qd > 0 && iq_row_bytes(gu_type, n_embd) > 0 && iq_row_bytes(d_type, n_ff) > 0 && is_iq(gu_type) && is_iq(d_type) && n_embd % qg == 0 && n_ff % qd == 0 &&
@@ -6025,12 +6062,38 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #endif
     // 147-verify STRATA_GU_SWIGLU=1: gate/up + SwiGLU + q8_1 in one launch where the CUDA layout's 16-lane kernel would run
     bool gs_done = false;
+#if STRATA_EXP_LAYOUTS && defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    // 10: GSQ gate/up+SwiGLU+Q8_1, 11: GSQ 16-lane down, 12: both.
+    // Unlike the older AMD layouts, these kernels support group-striding.
+    // Do not use them for folded/scaled experts or other model geometries.
+    const int gsq_mode=exp_mode();
+    const bool gsq_geo=L.n_embd==2048 && L.n_ff==512 && !L.tail_off && !L.had_block &&
+        !v1 && !g_old_kernels && !expdec_mode();
+    const bool gsq_gu=gsq_geo && (gsq_mode==10 || gsq_mode==12);
+    const bool gsq_dn=gsq_geo && (gsq_mode==11 || gsq_mode==12);
+    if (gsq_gu && g_exp_phase!=2) {
+        const dim3 grid(16,(unsigned)gy);
+#define GSQ_GU64(T) case T: { \
+        bool stage=g_stage_grid && !((T==18 || T==21) && !stage_tables_on()); \
+        if(stage) native_gu_swiglu_kernel<T,true,64><<<grid,512,0,s>>>(grp_ptr,grp_start,n_groups,ent_tok,X,L,hq); \
+        else native_gu_swiglu_kernel<T,false,64><<<grid,512,0,s>>>(grp_ptr,grp_start,n_groups,ent_tok,X,L,hq); \
+        gs_done=true; break; }
+        switch(L.gu_type) {
+            GSQ_GU64(16) GSQ_GU64(17) GSQ_GU64(18) GSQ_GU64(21) GSQ_GU64(22) GSQ_GU64(29)
+            default:break;
+        }
+#undef GSQ_GU64
+        if(gs_done) check("native_expert_grouped/gsq-gu64");
+    }
+#else
+    const bool gsq_dn=false;
+#endif
 #if STRATA_EXP_LAYOUTS
     const bool gs_layout = !fused_gu && em0 == 0;
 #else
     const bool gs_layout = true;
 #endif
-    if (gs_layout && g_exp_phase == 0 && !v1 && gu_swiglu_on() && !(expdec_mode() && !g_old_kernels && expdec_gu_ok(L))) {
+    if (!gs_done && gs_layout && g_exp_phase == 0 && !v1 && gu_swiglu_on() && !(expdec_mode() && !g_old_kernels && expdec_gu_ok(L))) {
         switch (L.gu_type) {
 #define STRATA_GS(T) case T: gs_done = launch_gu_swiglu<T>(L, gy, s, grp_ptr, grp_start, n_groups, ent_tok, X, hq); break;
             STRATA_GU_FMTS(STRATA_GS)
@@ -6107,6 +6170,19 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     check("native_expert_grouped/swiglu");
     }
     if (g_exp_phase == 1) return;
+#if STRATA_EXP_LAYOUTS && defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if (gsq_dn) {
+        const dim3 grid(128,(unsigned)gy);
+        bool done=true;
+#define GSQ_D16(T) case T: gsq_down16_kernel<T><<<grid,256,0,s>>>(grp_ptr,grp_start,n_groups,ent_dst,hq,L,out); break;
+        switch(L.d_type) {
+            GSQ_D16(16) GSQ_D16(17) GSQ_D16(18) GSQ_D16(21) GSQ_D16(22)
+            default: done=false; break;
+        }
+#undef GSQ_D16
+        if(done) {check("native_expert_grouped/gsq-down16");return;}
+    }
+#endif
     const bool tq_sub8 = (L.d_type == 144 || L.d_type == 146) && !g_old_kernels && !g_no_sub16_gu && L.n_ff == 640 && (tq_stage_on() || tq_sub8_on());   // the trellis down rows as 8-lane rows
     const int d_rows = (!g_old_kernels && !g_no_sub16_gu && L.n_ff == 640) ? (L.d_type == 20 || L.d_type == 40 || tq_sub8 ? 32 : (L.d_type == 42 ? 16 : 8)) : 8;
     const int tq_ch = tq_sub8 ? tq_row_chunks() : 1;   // the staged trellis down kernel takes this many 32-row chunks a block

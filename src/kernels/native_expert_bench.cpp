@@ -140,14 +140,24 @@ int main(int argc, char** argv) {
             K::native_expert_grouped(L, dptrs[rot_i++ % ROT], dstart, dn, ddst, dtok, CAP, CAPE, dxq, dscr, dout, s);
         };
         std::vector<float> ref((size_t) NE * H), got((size_t) NE * H);
+        const size_t fa=((size_t)CAPE*FF*4+255)&~(size_t)255, hbytes=(size_t)NE*FF/32*36;
+        std::vector<uint8_t> href(hbytes),hgot(hbytes);
+        cudaMemsetAsync(dscr,0xff,K::native_expert_scratch_bytes(CAPE,FF),s);
         cudaMemsetAsync(dout, 0xff, got.size() * 4, s);
         run(mref, 0);
         cudaMemcpyAsync(ref.data(), dout, ref.size() * 4, cudaMemcpyDeviceToHost, s);
+        cudaMemcpyAsync(href.data(),(uint8_t*)dscr+3*fa,hbytes,cudaMemcpyDeviceToHost,s);
+        cudaMemsetAsync(dscr,0xff,K::native_expert_scratch_bytes(CAPE,FF),s);
         cudaMemsetAsync(dout, 0xff, got.size() * 4, s);
         run(mode, 0);
         cudaMemcpyAsync(got.data(), dout, got.size() * 4, cudaMemcpyDeviceToHost, s);
+        cudaMemcpyAsync(hgot.data(),(uint8_t*)dscr+3*fa,hbytes,cudaMemcpyDeviceToHost,s);
         if (cudaStreamSynchronize(s) != cudaSuccess) { std::printf("layer %d: CUDA error\n", l); return 1; }
-        size_t ndiff = 0;
+        size_t ndiff = 0, hd=0,nonfinite=0;
+        for(size_t i=0;i<hbytes;++i) hd+=href[i]!=hgot[i];
+        for(size_t i=0;i<ref.size();++i) nonfinite+=!std::isfinite(ref[i])||!std::isfinite(got[i]);
+        std::printf("layer %d q8_1 bytes differing %zu of %zu, nonfinite %zu\n",l,hd,hbytes,nonfinite);
+        if(hd || nonfinite) ++failures;
         double worst = 0;
         for (size_t i = 0; i < ref.size(); ++i)
             if (std::memcmp(&ref[i], &got[i], 4) != 0) {
@@ -156,17 +166,18 @@ int main(int argc, char** argv) {
             }
         static const bool graph = std::getenv("BENCH_GRAPH") != nullptr;   // [claude] q4lat: the calls captured in one graph (the engine's launch cost)
         auto time = [&](int m, int phase) {
+            if (phase == 2) {run(m,1); if(cudaStreamSynchronize(s)!=cudaSuccess) std::exit(3);}
             if (graph) {
                 cudaGraph_t gr; cudaGraphExec_t ge;
-                cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal);
+                if(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal)!=cudaSuccess) std::exit(4);
                 for (int i = 0; i < iters; ++i) run(m, phase);
-                cudaStreamEndCapture(s, &gr);
-                cudaGraphInstantiate(&ge, gr, nullptr, nullptr, 0);
-                cudaGraphLaunch(ge, s); cudaGraphLaunch(ge, s);
+                if(cudaStreamEndCapture(s, &gr)!=cudaSuccess) std::exit(5);
+                if(cudaGraphInstantiate(&ge, gr, nullptr, nullptr, 0)!=cudaSuccess) std::exit(6);
+                if(cudaGraphLaunch(ge,s)!=cudaSuccess || cudaGraphLaunch(ge,s)!=cudaSuccess) std::exit(7);
                 cudaEventRecord(e0, s);
-                cudaGraphLaunch(ge, s);
+                if(cudaGraphLaunch(ge,s)!=cudaSuccess) std::exit(8);
                 cudaEventRecord(e1, s);
-                cudaEventSynchronize(e1);
+                if(cudaEventSynchronize(e1)!=cudaSuccess) std::exit(9);
                 float ms = 0;
                 cudaEventElapsedTime(&ms, e0, e1);
                 cudaGraphExecDestroy(ge); cudaGraphDestroy(gr);

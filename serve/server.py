@@ -215,6 +215,7 @@ REASONING_WRAP_UP = "\n\nI have thought about this long enough; time to give my 
 # continues from the live session.  Without it the engine ran a window or two past the cut, and the next pass read the
 # whole reasoning again from the checkpoint before it.  The server's own key in `sampling`, never a client's.
 HOLD_KEY = "_strata_hold"
+CONTINUATION_KEY = "_strata_internal_continuation_prefix"
 # #728: opt-in handling of reasoning that repeats whole passages (which the single-token guard above cannot see).
 # "reasoning_loop_recovery": "stop" ends the reply there; "recover" (or true) goes on from the same output with the
 # low-effort instruction in place of the xhigh one.  Both off by default.
@@ -1012,6 +1013,7 @@ class StrataEngine:
         self.log_path = log
         self.proc, self.pump, self.log = None, None, None
         self.ended, self.unloaded = True, True
+        self._startup_vram_pending = False
         self.max_context = int(args[args.index("--max-context") + 1]) if "--max-context" in args else 4096
         self.can_stop = False            # the engine honours a STOP line mid-request (READY <ctx> stop)
         self.can_hold = False            # the engine takes GEN hold=N:ID (READY <ctx> ... hold)
@@ -1116,6 +1118,17 @@ class StrataEngine:
                     self.log.close()
             except (OSError, subprocess.TimeoutExpired):
                 pass
+            # Startup VRAM replan is explicit and bounded; the previous process must be fully gone.
+            cap = self.info.get("startup_vram_replan_slots")
+            if (not timed_out and self.proc.returncode == 2 and isinstance(cap, int) and cap > 0 and
+                    _attempt < START_RETRIES and env and env.get("STRATA_STARTUP_VRAM_BUDGET") == "1"):
+                old_cap = int(env.get("STRATA_STARTUP_EXPERT_CAP", "0"))
+                if not old_cap or cap < old_cap:
+                    retry_env = dict(env, STRATA_STARTUP_EXPERT_CAP=str(cap))
+                    print(f"[strata] startup VRAM target not met; retrying with at most {cap} expert slots", flush=True)
+                    time.sleep(2.0)
+                    self._retry_startup_vram(exe, args, cwd, log, env, retry_env, lazy, cpus, _attempt)
+                    return
             if not timed_out and _attempt < START_RETRIES and \
                     transient_start_failure(log, log_start, time.monotonic() - spawned_at, self.proc.returncode):
                 wait_s = 2.0 * (2 ** _attempt)              # 2, 4, 8 s: the previous process's GPU queues go away
@@ -1154,7 +1167,9 @@ class StrataEngine:
             self.info.update(drafting.engine_info(args, start_log_text(log, log_start), drafting.take_note()))
         except Exception:                               # noqa: BLE001 - a note must never stop a start
             pass
-        self.ended = False                              # READY: alive from here (restart() set it True, #344)
+        # Native READY only opens the internal command channel. Public admission waits for the VRAM gate.
+        self._startup_vram_pending = self.info.get("startup_vram_active") == 1
+        self.ended = False
         # the engine's stdout on a thread, so a request can wait with a timeout (heartbeats, cancel checks)
         self.lines: queue.Queue = queue.Queue()
         # --batch: concurrent requests in the engine's batch slots (see generate_batched).  The engine says how many
@@ -1209,6 +1224,56 @@ class StrataEngine:
         self.wlock = threading.Lock()                   # stdin writes from several request threads
         self.pump = threading.Thread(target=self._pump, daemon=True)
         self.pump.start()
+        if self.info.get("startup_vram_active") == 1:
+            try:
+                # A bounded synthetic prompt below the configured parking threshold.
+                # GEMM libraries are already warmed natively; this exercises common verify windows.
+                park_min = int(args[args.index("--conversation-cache-min-tokens")+1]) if "--conversation-cache-min-tokens" in args else 2048
+                warm_len = min(1536, park_min - 129, self.max_context - 128)
+                if warm_len < 128:
+                    raise EngineDied("startup VRAM warmup needs at least 128 prompt tokens below the cache parking threshold")
+                print(f"[strata] startup-only VRAM warmup ({warm_len} input tokens, up to 128 generated)", flush=True)
+                warm_ids = [32 + ((i*73 + i*i*11) % 96) for i in range(warm_len)]
+                for _ in self.generate(warm_ids, 128, {"temperature": 0, "strata_checkpoint": False}, threading.Event(), _startup_warmup=True):
+                    pass
+                self.proc.stdin.write("STARTUP_VRAM_CHECK\n")
+                self.proc.stdin.flush()
+                try:
+                    result = self.lines.get(timeout=30)
+                except queue.Empty:
+                    raise EngineDied("startup VRAM check timed out") from None
+                if result is None:
+                    raise EngineDied("engine exited during startup VRAM check")
+                result = result.strip()
+                if result != "STARTUP_VRAM PASS":
+                    if not result.startswith("STARTUP_VRAM REPLAN "):
+                        raise EngineDied("startup VRAM check: " + result)
+                    cap = int(result.split()[-1])
+                    old_cap = int((env or {}).get("STRATA_STARTUP_EXPERT_CAP", "0"))
+                    if not (cap > 0 and _attempt < START_RETRIES and (not old_cap or cap < old_cap)):
+                        raise EngineDied("startup VRAM retry limit reached")
+                    self.close()
+                    retry_env = dict(env or os.environ, STRATA_STARTUP_EXPERT_CAP=str(cap))
+                    print(f"[strata] post-warmup target not met; reloading with at most {cap} expert slots", flush=True)
+                    time.sleep(2.0)
+                    self._retry_startup_vram(exe, args, cwd, log, env, retry_env, lazy, cpus, _attempt)
+                    return
+                self.info["startup_vram_validated"] = 1
+                self.last, self.progress, self.reused = {}, None, 0
+                self.progress_ms, self.prefill_tok_s_mean = 0, None
+                self._startup_vram_pending = False
+                print("[strata] startup VRAM post-warmup target met", flush=True)
+            except BaseException:
+                self.close()
+                raise
+
+    def _retry_startup_vram(self, exe, args, cwd, log, env, retry_env, lazy, cpus, attempt):
+        original_spawn = (exe, list(args), cwd, log, env, False, cpus)
+        try:
+            StrataEngine.__init__(self, exe, args, cwd, log, retry_env, lazy, cpus, attempt + 1)
+        finally:
+            # A cap is valid only for the current startup transaction, including a failed transaction.
+            self.spawn = original_spawn
 
     def _pump(self):
         proc, lines = self.proc, self.lines             # this process's: a restart replaces both (#344)
@@ -1288,9 +1353,12 @@ class StrataEngine:
                 "grep -i -E 'killed process|out of memory'); Windows slows down instead. Close other programs or use a "
                 "smaller model (Q2_0 / IQ2_XS).")
 
-    def alive(self) -> bool:
+    def _process_alive(self) -> bool:
         proc = self.proc                                 # read once: restart() / close() may set it to None meanwhile
         return proc is not None and not getattr(self, "ended", False) and proc.poll() is None
+
+    def alive(self) -> bool:
+        return not getattr(self, "_startup_vram_pending", False) and self._process_alive()
 
     # todo 7: after a request's ERR line, how long Service.run waits to see whether the engine ends (an engine that
     # cannot go on prints its ERR, unwinds and exits: ~2 s on a 2-GPU Q4 engine).  ERR_GOES_ON: lines after which the
@@ -1355,7 +1423,7 @@ class StrataEngine:
         close() ends and waits for the old process first (EngineStuck when it cannot be ended).  A start that still
         exits before READY - a dead engine's VRAM can take a while to come back, notably on ROCm - is retried
         (PR #637)."""
-        info = dict(self.info)
+        info = {k: v for k, v in self.info.items() if not k.startswith("startup_vram_")}
         self.starting = True                     # prepare() answers 503 "starting" meanwhile (#344)
         try:
             self.close()
@@ -1368,10 +1436,12 @@ class StrataEngine:
                     self.__init__(*self.spawn)
                     break
                 except RuntimeError:
-                    try:
-                        self.proc.wait(timeout=60)
-                    except (subprocess.TimeoutExpired, OSError):
-                        pass
+                    proc = self.proc
+                    if proc is not None:
+                        try:
+                            proc.wait(timeout=60)
+                        except (subprocess.TimeoutExpired, OSError):
+                            pass
                     if i == tries - 1:
                         raise
                     print(f"[strata] the engine did not start (try {i + 1} of {tries}); again in "
@@ -1511,6 +1581,9 @@ class StrataEngine:
             keys += f" hold={hold[0]}:{hold[1]}"
         # "strata_checkpoint": false - a one-shot call (a classification, a probe) whose turn no later request
         # extends: no conversation checkpoint for it (#830).  It still reuses a cached prefix.  Absent = as before.
+        continuation = sampling.get(CONTINUATION_KEY)
+        if isinstance(continuation, int) and not isinstance(continuation, bool) and continuation > 0:
+            keys += f" internal_continue={continuation}"
         if sampling.get("strata_checkpoint") is False:
             keys += " ckpt=0"
         # #2228: the pictures' keys (hex, in prompt order): the engine matches a picture by them, not by its embeddings
@@ -2260,11 +2333,12 @@ class StrataEngine:
                          "tok_s": round(r["generated"] / max(1e-6, now - ft), 1) if ft else None})
         return view
 
-    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None, *, _startup_warmup=False):
         """Yields token ids, and None as a heartbeat every 10 s while the engine is quiet (reading a long prompt):
         the HTTP layer turns it into an SSE comment, which keeps clients' watchdogs calm and notices a client that
         has gone.  A consumer that stops early (or `cancel`) makes the engine STOP, so it does not run to max_new."""
-        if not self.alive():
+        allowed = self._process_alive() if _startup_warmup and getattr(self, "_startup_vram_pending", False) else self.alive()
+        if not allowed:
             raise EngineDied("the engine is unavailable; this request was not sent")
         bias_api.validate_request(sampling or {}, self, None)
         if getattr(self, "batch", 0):
@@ -2726,6 +2800,11 @@ class Vision:
             args += ["--max-tokens", str(limit)]
         if cfg.get("min_tokens"):                       # #767: mtmd's image_min_tokens (a hand-edited key)
             args += ["--min-tokens", str(cfg["min_tokens"])]
+        if cfg.get("flash_attn") is not None:
+            fa = cfg["flash_attn"]
+            if fa not in ("on", "off", "auto"):
+                raise ValueError("invalid vision.flash_attn")
+            args += ["--flash-attn", fa]
         return args
 
     def _ensure_dir(self):
@@ -5374,10 +5453,18 @@ class Service:
                         hold_end = te[0] if len(te) == 1 else None
                     for ev in opening:
                         yield "event", ev
+                    continuation_prefix = 0
                     while True:
                         segment_before = getattr(self.engine, "last", None)
                         segments_before = len(segments)     # (#879: a pass sent again leaves no segment)
-                        pass_sampling = {k: v for k, v in (sampling or {}).items() if k != HOLD_KEY}
+                        # Never accept the private marker from an HTTP caller.
+                        pass_sampling = {k: v for k, v in (sampling or {}).items()
+                                         if k not in (HOLD_KEY, CONTINUATION_KEY)}
+                        if (continuation_prefix and not emb and not par
+                                and not getattr(self.engine, "batch", 0)
+                                and not getattr(self.engine, "multi", 0)):
+                            pass_sampling[CONTINUATION_KEY] = continuation_prefix
+                        continuation_prefix = 0
                         held = hold_end is not None and budget is not None
                         if held:   # the reasoning tokens left before the budget (at least one: a cut not yet clean)
                             pass_sampling[HOLD_KEY] = (max(1, int(budget) - thought), int(hold_end))
@@ -5575,6 +5662,7 @@ class Service:
                                     self._note(n, evs, st, rate)
                                     for ev in evs:
                                         yield "event", ev
+                                continuation_prefix = len(prompt)
                                 prompt = prompt + seg + extra
                                 finish = "length"
                                 continue
@@ -5583,6 +5671,7 @@ class Service:
                                 and len(segments) > segments_before):
                             # the engine stopped at the hold but the cut is not clean yet (a character split across
                             # tokens, a tag held back) or the reasoning count is short: on from the live session
+                            continuation_prefix = len(prompt)
                             prompt = prompt + seg
                             continue
                         if not (wrap or opens) or cancel.is_set():
@@ -5615,6 +5704,7 @@ class Service:
                         if stops is not None and stops.hit is not None:
                             finish = "stop"
                             break
+                        continuation_prefix = len(prompt)
                         prompt = prompt + seg + extra
                     if cancel.is_set():
                         finish = "cancel"

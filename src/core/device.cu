@@ -1,5 +1,6 @@
 // src/core/device.cu - P2.S1: the CUDA side of the runtime core.
 #include "strata/core/device.hpp"
+#include "strata/core/startup_vram.hpp"
 
 #include <cuda_runtime.h>
 
@@ -134,6 +135,9 @@ bool device_summary(int ordinal, std::string& name, std::string& detail) {
 #endif
 #include <windows.h>
 #include <dxgi1_4.h>
+#include <pdh.h>
+#include <pdhmsg.h>
+#include <cwchar>
 #include <atomic>
 #include <cstdlib>
 #include <mutex>
@@ -216,7 +220,50 @@ hipError_t mem_get_info(size_t* free_bytes, size_t* total_bytes) {
     *free_bytes = *free_bytes > withheld ? *free_bytes - withheld : 0;
     return e;
 }
+// Exact adapter counter, not a sum of per-process counters. No PDH thread or persistent query.
+bool startup_vram_sample(strata::core::StartupVramReading& r) {
+    r = {};
+    int dev = 0;
+    hipDeviceProp_t p{};
+    size_t free_b = 0, total_b = 0;
+    if (hipGetDevice(&dev) != hipSuccess || hipGetDeviceProperties(&p, dev) != hipSuccess ||
+        first_mem_get_info(&free_b, &total_b) != hipSuccess || p.integrated) return false;
+    auto* adapter = budget_adapter(dev);
+    DXGI_QUERY_VIDEO_MEMORY_INFO local{};
+    if (!adapter || FAILED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local)) ||
+        !local.Budget || !total_b) return false;
+    LUID luid{};
+    std::memcpy(&luid, p.luid, sizeof luid);
+    wchar_t path[160]{};
+    std::swprintf(path, sizeof(path)/sizeof(path[0]),
+                  L"\\GPU Adapter Memory(luid_0x%08x_0x%08x_phys_0)\\Dedicated Usage",
+                  (unsigned)luid.HighPart, (unsigned)luid.LowPart);
+    static HMODULE lib = LoadLibraryW(L"pdh.dll");
+    if (!lib) return false;
+    const auto open = reinterpret_cast<decltype(&PdhOpenQueryW)>(GetProcAddress(lib, "PdhOpenQueryW"));
+    const auto add = reinterpret_cast<decltype(&PdhAddEnglishCounterW)>(GetProcAddress(lib, "PdhAddEnglishCounterW"));
+    const auto collect = reinterpret_cast<decltype(&PdhCollectQueryData)>(GetProcAddress(lib, "PdhCollectQueryData"));
+    const auto value = reinterpret_cast<decltype(&PdhGetFormattedCounterValue)>(GetProcAddress(lib, "PdhGetFormattedCounterValue"));
+    const auto close = reinterpret_cast<decltype(&PdhCloseQuery)>(GetProcAddress(lib, "PdhCloseQuery"));
+    if (!open || !add || !collect || !value || !close) return false;
+    PDH_HQUERY q = nullptr;
+    if (open(nullptr, 0, &q) != ERROR_SUCCESS) return false;
+    PDH_HCOUNTER c = nullptr;
+    PDH_FMT_COUNTERVALUE v{};
+    const bool ok = add(q, path, 0, &c) == ERROR_SUCCESS &&
+                    collect(q) == ERROR_SUCCESS &&
+                    value(c, PDH_FMT_LARGE | PDH_FMT_NOSCALE, nullptr, &v) == ERROR_SUCCESS &&
+                    (v.CStatus == PDH_CSTATUS_VALID_DATA || v.CStatus == PDH_CSTATUS_NEW_DATA) &&
+                    v.largeValue >= 0;
+    close(q);
+    if (!ok) return false;
+    r = {total_b, (uint64_t)v.largeValue, free_b, local.Budget, local.CurrentUsage};
+    return true;
+}
 }  // namespace strata::hip_compat
+namespace strata::core {
+bool read_startup_vram(StartupVramReading& r) { return strata::hip_compat::startup_vram_sample(r); }
+}
 #endif
 
 namespace strata::core {

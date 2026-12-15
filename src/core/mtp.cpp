@@ -1053,7 +1053,11 @@ void mtp_list_nodes(cudaGraph_t graph, const char* what) {
         if (ty == hipGraphNodeTypeKernel) {
             hipKernelNodeParams kp{};
             if (hipGraphKernelNodeGetParams(nd, &kp) == hipSuccess && kp.func != nullptr) {
+#if defined(_WIN32)
+                const char* fn = nullptr; // ROCm 7.2 Windows lacks this optional debug symbol
+#else
                 const char* fn = hipKernelNameRefByPtr(kp.func, nullptr);
+#endif
                 if (fn != nullptr) name = fn;
             }
         }
@@ -1493,7 +1497,11 @@ bool finish_capture(cudaStream_t cs, bool ok, cudaGraphExec_t& exec, const char*
             if (ty == hipGraphNodeTypeKernel) {
                 hipKernelNodeParams kp{};
                 if (hipGraphKernelNodeGetParams(nd, &kp) == hipSuccess) {
+#if defined(_WIN32)
+                    const char* fn = nullptr; // ROCm 7.2 Windows lacks this optional debug symbol
+#else
                     const char* fn = hipKernelNameRefByPtr(kp.func, cs);
+#endif
                     name = std::string(fn ? fn : "kernel?") + " g" + std::to_string(kp.gridDim.x * kp.gridDim.y * kp.gridDim.z);
                 }
             }
