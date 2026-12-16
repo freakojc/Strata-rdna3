@@ -2141,7 +2141,7 @@ bool gu_covered(int t) {
 #if defined(__HIPCC__)
            || (t == T_Q2_0 && dev_info().w12)   // gfx12: the native Q2_0 pack's gate/up on native_w11_kernel (64-value blocks)
            || ((t == T_Q4_K || t == T_Q5_K) && kq_on())   // the gfx11 kernels only
-           || (q3k_on() && (t == T_Q3_K || t == T_Q2_K || t == T_Q2_0))   // [kq] GSQ-RCO Q3_K gate/up
+           || (q3k_on() && (t == T_Q3_K || t == T_Q2_K || t == T_Q2_0))   // [kq] fused planning (the launch is the FP16 pair: q3k_pair_shape)
 #endif
         ;
 }
@@ -2149,7 +2149,7 @@ bool d_covered(int t) {
     return t == T_Q2_0 || t == T_IQ4_NL
 #if defined(__HIPCC__)
            || ((t == T_Q5_1 || t == T_Q8_0) && kq_on())
-           || (q3k_on() && (t == T_Q3_K || t == T_Q2_K))   // [kq] GSQ-RCO Q3_K down
+           || (q3k_on() && (t == T_Q3_K || t == T_Q2_K))   // [kq] fused planning (the launch is the FP16 pair)
 #endif
         ;
 }
@@ -2271,7 +2271,7 @@ bool kq_pair_shape(int gu_type, int d_type) {
 #if defined(__HIPCC__)
     if constexpr (!kKqDown) return false;
     if (gsq_iq3s_pair_shape(gu_type, d_type) || gsq_extra_pair_shape(gu_type, d_type)) return true;
-    if (q3k_pair_shape(gu_type, d_type)) return true;
+    if (q3k_pair_shape(gu_type, d_type)) return true;   // [kq] capability for the planner; the launch is the FP16 pair
     // [claude 12-13] q8pf: Qwen4 Q8_0 experts (gate/up and down Q8_0) on the same FP16 pair kernels (FP16 activations,
     // the weights decoded in the kernel - no int8 activation step)
     static const bool q8 = [] { const char* v = std::getenv("STRATA_PF_Q8_PAIRS"); return v == nullptr || v[0] != '0'; }();
@@ -2437,7 +2437,6 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             case T_IQ3_XXS: STRATA_NW_GU(T_IQ3_XXS); break;
             case T_IQ3_S: STRATA_NW_GU(T_IQ3_S); break;
             case T_Q2_0: STRATA_NW_GU(T_Q2_0); break;
-            case T_Q3_K: if (q3k_on()) { STRATA_NW_GU(T_Q3_K); break; }
             case T_Q4_K: STRATA_NW_GU(T_Q4_K); break;
             case T_Q5_K: STRATA_NW_GU(T_Q5_K); break;
             default: STRATA_NW_GU(T_IQ4_XS); break;
@@ -2452,7 +2451,6 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             else STRATA_F16_LAUNCH(T_IQ4_NL, false, f16::D_NFB, ha8, nullptr, dm);
         }
         else if (g.d_type == T_Q2_0) STRATA_NW_D(T_Q2_0);
-        else if (g.d_type == T_Q3_K && q3k_on()) STRATA_NW_D(T_Q3_K);
         else if (g.d_type == T_Q5_1) STRATA_NW_D(T_Q5_1);
         else if (g.d_type == T_Q8_0) STRATA_NW_D(T_Q8_0);
         else STRATA_NW_D(T_IQ4_NL);
