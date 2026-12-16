@@ -1176,6 +1176,9 @@ class StrataEngine:
         # it runs (INFO batch_slots=N: it may have fewer than asked, or none, when they do not fit)
         asked = next((int(args[args.index(k) + 1]) for k in ("--batch", "--slots") if k in args), 0)
         self.batch = int(self.info.get("batch_slots") or 0)
+        # [claude ms-20261214] --batch-context: the cells a slot holds (0: the engine's whole context).  A request whose prompt +
+        # max_new does not fit there (e.g. no max_tokens: the whole room) runs on the solo path only, never in a slot
+        self.slot_ctx = int(self.info.get("batch_context") or 0)
         if asked and self.batch != asked:
             print(f"[strata] parallel requests: {asked} asked, the engine runs {self.batch or 'one at a time'} "
                   "(its log says why)", flush=True)
@@ -1902,6 +1905,18 @@ class StrataEngine:
         with self.slot_cv:
             return sum(1 for b in self.slot_busy if b) == 1 and self.waiting == 0
 
+    def _pick_slot_for(self, prompt: list[int], out: list[int]):
+        """[claude ms-20261214] pick_slot, except that a new request (no output yet) takes no slot while a request that
+        only fits the solo path waits for the slots to empty (the caller holds slot_cv)."""
+        if getattr(self, "solo_wanted", 0) > 0 and not out:
+            return None
+        return self.pick_slot(prompt)
+
+    def _fits_slot(self, plen: int, left: int) -> bool:
+        """[claude ms-20261214] whether a request with `plen` prompt tokens and `left` to generate fits a slot's context."""
+        ctx = getattr(self, "slot_ctx", 0) or 0
+        return ctx <= 0 or plen + left + 8 <= ctx
+
     def _shorter_waiting(self, plen: int) -> bool:
         """#656: someone waits for the control lines with a prompt under half this one's: worth giving way to."""
         with self.slot_cv:
@@ -1951,8 +1966,35 @@ class StrataEngine:
                     if not ok:
                         return
                     holding, born = True, self.gen                  # (the engine it now has the control lines of)
+                fits = self._fits_slot(len(prompt), left)
                 with self.slot_cv:
                     alone = not any(self.slot_busy) and self.waiting == 0
+                    if not fits:   # [claude ms-20261214] solo only: once the slots are idle, whoever else waits
+                        alone = not any(self.slot_busy)
+                if not fits and not alone:
+                    # wait for the slots to empty, without the control lines (a slot's read may need them), then run solo
+                    if holding:
+                        self.ctl.release()
+                        holding = False
+                    with self.slot_cv:
+                        self.solo_wanted = getattr(self, "solo_wanted", 0) + 1
+                    try:
+                        beat = time.monotonic()
+                        while not cancel.is_set():
+                            with self.slot_cv:
+                                if not any(self.slot_busy):
+                                    break
+                                self.slot_cv.wait(timeout=0.5)
+                            if time.monotonic() - beat >= 10.0:
+                                beat = time.monotonic()
+                                yield None
+                    finally:
+                        with self.slot_cv:
+                            self.solo_wanted -= 1
+                            self.slot_cv.notify_all()
+                    if cancel.is_set():
+                        return
+                    continue
                 if alone and left > 1:
                     head = f"GENI {left}{leg_keys()} {embeddings}" if embeddings else f"GEN {left}{leg_keys()}"
                     self._last_done = None                  # (#879: this request's DONE decides below)
@@ -1983,7 +2025,7 @@ class StrataEngine:
                                     self.slot_claims.add(reserved)
                             if reserved is not None:
                                 self._send(f"BYIELD {reserved}")
-                    for x in self._control(cancel, pending.append, stop_when=others, on_quiet=give_way):
+                    for x in self._control(cancel, pending.append, stop_when=others if fits else None, on_quiet=give_way):
                         while pending:
                             t = pending.pop(0)
                             out.append(t)
@@ -2028,7 +2070,9 @@ class StrataEngine:
                             if deadline is not None and time.monotonic() >= deadline:
                                 raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                             with self.slot_cv:
-                                slot = self.pick_slot(prompt)
+                                # [claude ms-20261214] a request that only fits the solo path waits for the slots to empty:
+                                # new requests do not take a slot meanwhile (a stopped solo one, with output, still does)
+                                slot = self._pick_slot_for(prompt, out)
                                 if slot is not None:
                                     self.slot_busy[slot] = True
                                     self.slot_claims.add(slot)
@@ -2043,7 +2087,7 @@ class StrataEngine:
                                 self.ctl.release()
                                 holding = False
                             with self.slot_cv:
-                                if self.pick_slot(prompt) is None:
+                                if self._pick_slot_for(prompt, out) is None:
                                     if (ENGINE_STALL_S or 0) > 0 and time.monotonic() - admit_since >= ENGINE_STALL_S:
                                         # the stall check of #1317 only watches a request on the control lines; one
                                         # waiting here is covered by looking for a slot nobody owns, and by saying so
@@ -2054,7 +2098,7 @@ class StrataEngine:
                                                   f"for a free slot (busy: {busy}, in use: {sorted(self.slot_claims)}, "
                                                   f"ending: {sorted(self.slot_releasing)}) (issue #1603)", flush=True)
                                     self._reap_orphan_slots()
-                                if self.pick_slot(prompt) is None:
+                                if self._pick_slot_for(prompt, out) is None:
                                     wait_remaining = deadline - time.monotonic() if deadline is not None else 1.0
                                     self.slot_cv.wait(timeout=min(1.0, max(0, wait_remaining)))
                             if cancel.is_set():
@@ -3671,6 +3715,11 @@ def child_env(cfg: dict, *, offline: bool = False) -> dict:
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in ordered_gpus(cfg))
     for k, v in (cfg.get("env") or {}).items():      # engine settings the config carries (AMD: the GEMM tuning table)
         env[str(k)] = str(v)
+    # [claude q4reg 12-10] ROCm: host buffers as kernel-owned GTT memory, not HMM-tracked user mappings that the kernel's
+    # compaction / reclaim invalidates (KFD evicts the queues and re-faults them; the "Bad page state" events came with
+    # these).  Every engine; a value the user or the config set is kept.  (Harmless where no ROCm runtime reads it.)
+    env.setdefault("HSA_USERPTR_FOR_PAGED_MEM", "0")
+    env.setdefault("HSA_SVM_FOR_PAGED_MEM", "0")      # newer ROCr: else paged allocations may go SVM (HMM-tracked too)
     if (cfg.get("arch") or "") == "deepseek41":      # (only this engine reads these; Qwen's environment is untouched)
         deepseek_slot_env(env, cfg)
     # Strict offline reaches children through the environment, because a tool subprocess or a model

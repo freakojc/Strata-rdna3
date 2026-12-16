@@ -95,9 +95,9 @@ bool pinned_coherent(void** h, size_t bytes) {
 
 TpPages::~TpPages() {
     for (int c = 0; c < 2; ++c) {
-        for (int p = 0; p < 2; ++p) if (inbox_h[c][p]) cudaFreeHost(inbox_h[c][p]);
+        for (int p = 0; p < kTpSlots; ++p) if (inbox_h[c][p]) cudaFreeHost(inbox_h[c][p]);
         if (flag_h[c]) cudaFreeHost(flag_h[c]);
-        for (int i = 0; i < 3; ++i)
+        for (int i = 0; i < kTpSlots + 1; ++i)
             if (vram_owned[c][i] != nullptr) {
                 const OnDevice on(dev[c]);
                 cudaFree(vram_owned[c][i]);
@@ -149,7 +149,7 @@ bool TpPages::alloc(int dev0, int dev1, int64_t n, std::string& err) {
         }
         for (int c = 0; ok && c < 2; ++c) {
             const OnDevice on(dev[c]);
-            for (int p = 0; ok && p < 2; ++p) {
+            for (int p = 0; ok && p < kTpSlots; ++p) {
                 void* q = nullptr;
                 if (hipExtMallocWithFlags(&q, bytes, hipDeviceMallocUncached) != hipSuccess || hipMemset(q, 0, bytes) != hipSuccess) { ok = false; break; }
                 vram_owned[c][p] = q;
@@ -158,7 +158,7 @@ bool TpPages::alloc(int dev0, int dev1, int64_t n, std::string& err) {
             void* f = nullptr;
             if (ok && (hipExtMallocWithFlags(&f, 256, hipDeviceMallocUncached) != hipSuccess || hipMemset(f, 0, 256) != hipSuccess)) ok = false;
             if (ok) {
-                vram_owned[c][2] = f;
+                vram_owned[c][kTpSlots] = f;
                 for (int d = 0; d < 2; ++d) flag_d[c][d] = (uint32_t*) f;
             }
             if (ok && hipDeviceSynchronize() != hipSuccess) ok = false;
@@ -170,7 +170,7 @@ bool TpPages::alloc(int dev0, int dev1, int64_t n, std::string& err) {
         }
         (void) cudaGetLastError();
         for (int c = 0; c < 2; ++c)
-            for (int i = 0; i < 3; ++i)
+            for (int i = 0; i < kTpSlots + 1; ++i)
                 if (vram_owned[c][i] != nullptr) {
                     const OnDevice on(dev[c]);
                     cudaFree(vram_owned[c][i]);
@@ -183,7 +183,7 @@ bool TpPages::alloc(int dev0, int dev1, int64_t n, std::string& err) {
     }
 #endif
     for (int c = 0; c < 2; ++c) {
-        for (int p = 0; p < 2; ++p) {
+        for (int p = 0; p < kTpSlots; ++p) {
             if (!pinned_coherent((void**) &inbox_h[c][p], bytes)) { err = "tp: the exchange inbox allocation failed"; return false; }
             std::memset(inbox_h[c][p], 0, bytes);
         }
@@ -193,7 +193,7 @@ bool TpPages::alloc(int dev0, int dev1, int64_t n, std::string& err) {
     for (int d = 0; d < 2; ++d) {
         const OnDevice on(dev[d]);
         for (int c = 0; c < 2; ++c) {
-            for (int p = 0; p < 2; ++p)
+            for (int p = 0; p < kTpSlots; ++p)
                 if (cudaHostGetDevicePointer((void**) &inbox_d[c][p][d], inbox_h[c][p], 0) != cudaSuccess) {
                     err = "tp: the exchange inbox has no device address on CUDA" + std::to_string(dev[d]);
                     return false;
@@ -360,7 +360,11 @@ bool TpWeights::build(const WeightTable& full, const ModelGeometry& g, int rank,
                     if (!mine || (it0 != table_.table_.end() && it0->second.native_data != nullptr)) continue;
                     kind = 5;
                 }
-                if (!strata::kernels::native_mmvq_supported(t.type)) { err = "tp: " + t.name + ": format not native"; return false; }
+                if (!strata::kernels::native_mmvq_supported(t.type)
+#if __has_include("strata/core/geometry_selected.hpp")
+                    && t.type != 30   // [claude] q8xl: BF16 slices (the verifier's BF16 GEMV)
+#endif
+                ) { err = "tp: " + t.name + ": format not native"; return false; }
                 if (!done.insert(t.name).second) { err = "tp: duplicate tensor " + t.name; return false; }
                 auto it = table_.table_.find(t.name);
                 if (it == table_.table_.end()) { err = "tp: " + t.name + " is not in the table"; return false; }
@@ -536,7 +540,10 @@ bool TpWeights::build(const WeightTable& full, const ModelGeometry& g, int rank,
                 cudaError_t st = cudaSuccess;
                 if (!cols.empty()) {   // every row's blocks of the column ranges: strided copies from the mapped file
                     const uint64_t new_row = new_in / (uint64_t) be * (uint64_t) bb;
-#if defined(_WIN32)
+                    // [claude] q4ctx 12-08: Linux too - ROCclr pins the pageable source of a 2D copy in place whatever
+                    // GPU_PINNED_MIN_XFER_SIZE says (140-384 overlapping 8.5 MiB KFD SVM registrations of the mapped GGUF per TP
+                    // load; the IOMMU-strict trial's fault class).  The packed 1D copy below stages through ROCclr's own pinned
+                    // buffers instead.  Load time only; the bytes on the card are the same.
                     (void) new_row;
                     // [claude] issue #6: on Windows a strided hipMemcpy2D from the read-only file mapping (MapViewOfFile,
                     // FILE_MAP_READ) returned success and wrote wrong bytes (8.3 of 8.4 MB of a slice differed; a standalone
@@ -553,15 +560,6 @@ bool TpWeights::build(const WeightTable& full, const ModelGeometry& g, int rank,
                         }
                     if (poff != bytes) { err = "tp: " + t.name + ": the slice bytes do not add up"; return false; }
                     st = cudaMemcpy(dst, packed.data(), bytes, cudaMemcpyHostToDevice);
-#else
-                    uint64_t doff = 0;
-                    for (const Range& c : cols) {
-                        const uint64_t w = c.count / (uint64_t) be * (uint64_t) bb, so = c.begin / (uint64_t) be * (uint64_t) bb;
-                        st = cudaMemcpy2D((uint8_t*) dst + doff, new_row, src + so, row_bytes, w, n_out, cudaMemcpyHostToDevice);
-                        if (st != cudaSuccess) break;
-                        doff += w;
-                    }
-#endif
                 } else {
                     uint64_t off = 0;
                     for (const Range& rg : rows) {
@@ -659,10 +657,35 @@ bool copy2d(Stager& st, int ddev, void* dst, size_t dpitch, int sdev, const void
     if (height == 0 || width == 0) return true;
     if (st.direct) {
         const OnDevice on(ddev);
+#if __has_include("strata/core/geometry_selected.hpp")
+        // [claude] q4ctx-20261208: the elastic K/V (--kv-grow, VMM ranges of 2 MiB chunks) - HIP refuses a 2D copy whose
+        // rows span more than one mapped chunk ("invalid argument", harness q4ctx/harness/vmm2d.cpp) while a 1D copy across
+        // chunks works: a refused block is halved until it fits in a chunk, a single row goes as a 1D copy.  The bytes
+        // copied are the same.
+        struct Split {
+            static bool run(void* d, size_t dp, const void* s, size_t sp, size_t w, size_t h) {
+                if (cudaMemcpy2DAsync(d, dp, s, sp, w, h, cudaMemcpyDefault, 0) == cudaSuccess) return true;
+                (void) cudaGetLastError();
+                if (h == 1) {
+                    if (cudaMemcpyAsync(d, s, w, cudaMemcpyDefault, 0) == cudaSuccess) return true;
+                    (void) cudaGetLastError();
+                    return false;
+                }
+                const size_t h0 = h / 2;
+                return run(d, dp, s, sp, w, h0) &&
+                       run((uint8_t*) d + h0 * dp, dp, (const uint8_t*) s + h0 * sp, sp, w, h - h0);
+            }
+        };
+        if (!Split::run(dst, dpitch, src, spitch, width, height)) {
+            err = "tp: a hand-over copy failed to start";
+            return false;
+        }
+#else
         if (cudaMemcpy2DAsync(dst, dpitch, src, spitch, width, height, cudaMemcpyDefault, 0) != cudaSuccess) {
             err = "tp: a hand-over copy failed to start";
             return false;
         }
+#endif
         if (ddev >= 0 && ddev < 2 && sdev >= 0 && sdev < 2) st.bytes[sdev][ddev] += (double) width * (double) height;
         if (ddev >= 0 && ddev < 64) st.used[ddev] = true;
         if (sdev >= 0 && sdev < 64) st.used[sdev] = true;
