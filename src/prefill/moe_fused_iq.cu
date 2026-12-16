@@ -126,14 +126,14 @@ __host__ __device__ constexpr int block_bytes(int t) {
          : t == T_Q6_K ? 210 : t == T_Q3_K ? 110 : t == T_Q2_K ? 84 : 18;
 }
 // the formats with a minimum (w = d q + m), and the raw words a sub-block's load stage holds
-__host__ __device__ constexpr bool has_min(int t) { return t == T_Q4_K || t == T_Q5_K || t == T_Q5_1; }
+__host__ __device__ constexpr bool has_min(int t) { return t == T_Q4_K || t == T_Q5_K || t == T_Q5_1 || t == T_Q2_K; }
 __host__ __device__ constexpr int raw_words(int t) {
     return t == T_Q4_K ? 10 : t == T_Q5_K ? 18 : t == T_Q6_K ? 18 : t == T_Q5_1 ? 6 : t == T_Q8_0 ? 9
-         : t == T_Q3_K ? 28 : 5;
+         : t == T_Q3_K ? 28 : t == T_Q2_K ? 22 : 5;
 }
 // [claude] q4pf: the formats read a 256-value super-block at a time along K (a down in one of them needs n_ff % 256 == 0)
-__host__ __device__ constexpr bool kq_sb(int t) { return t == T_Q4_K || t == T_Q5_K || t == T_Q6_K; }
-__host__ __device__ constexpr bool per16(int t) { return t == T_IQ2_XS || t == T_IQ2_S; }
+__host__ __device__ constexpr bool kq_sb(int t) { return t == T_Q4_K || t == T_Q5_K || t == T_Q6_K || t == T_Q3_K || t == T_Q2_K; }
+__host__ __device__ constexpr bool per16(int t) { return t == T_IQ2_XS || t == T_IQ2_S || t == T_Q3_K; }
 __host__ __device__ constexpr int grid_bytes(int t) {
     return t == T_IQ2_XXS ? 256 * 8 : t == T_IQ2_XS ? 512 * 8 : t == T_IQ2_S ? 1024 * 8 : t == T_IQ3_XXS ? 256 * 4
          : t == T_IQ3_S ? 512 * 4 : 0;
@@ -381,6 +381,11 @@ template <int T, int NW> __device__ __forceinline__ void load_unit(const uint8_t
         for (int k = 0; k < 8; ++k) { w[k] = ld32a(ql + 4 * k); w[8 + k] = ld32a(qh + 4 * k); }
         w[16] = ld16(bp + 208) | ((uint32_t) ld16(bp + 192 + 8 * n + 2 * j) << 16);
         w[17] = (uint32_t) (4 * (j >> 1)) | ((uint32_t) (2 * j) << 8);
+    } else if constexpr (T == T_Q2_K) {
+        // [kq] Q2_K (84 B): scales[16], qs[64], d, dmin at 80.  Copied whole (21 words), sub-block ib in w[21].
+#pragma unroll
+        for (int k = 0; k < 21; ++k) w[k] = ld32(bp + 4 * k);
+        w[21] = (uint32_t) ib;
     } else if constexpr (T == T_Q3_K) {
         // [kq] Q3_K (110 B): hmask[32], qs[64], scales[12], d at 108.  The block is copied whole (27 words);
         // the sub-block ib goes in the spare high byte of the last word (convert reads it).
@@ -432,33 +437,52 @@ __device__ __forceinline__ void convert(const uint32_t (&w)[NW], const uint8_t* 
         const float d = half_at(w[16]);
         s0 = d * (float) (int8_t) (w[16] >> 16);
         s1 = d * (float) (int8_t) (w[16] >> 24);
+    } else if constexpr (T == T_Q2_K) {
+        // [kq] Q2_K: 32 values = two 16-value groups; scale byte 2 ib (low nibble scope, high nibble min), 2-bit codes
+        // at shift 2 j of qs half n; w = d sc q - dmin min (llama.cpp dequantize_row_q2_K).
+        const uint8_t* b = reinterpret_cast<const uint8_t*>(w);
+        const int ib = (int) w[21], n = ib >> 2, j = ib & 3, sh = 2 * j;
+        const uint8_t* qp = b + 16 + 32 * n;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            q[k] = (ld32(qp + 4 * k) >> sh) & 0x03030303u;
+            q[4 + k] = (ld32(qp + 16 + 4 * k) >> sh) & 0x03030303u;
+        }
+        const uint8_t sc = b[2 * ib];
+        const float d = half_at(w[20] & 0xffffu), mn = half_at(w[20] >> 16);
+        s0 = d * (float) (sc & 0xF);
+        s1 = -(mn * (float) (sc >> 4));
     } else if constexpr (T == T_Q3_K) {
-        // [kq] Q3_K: 32 values = two 16-value groups (scales 2 ib, 2 ib + 1; no minimum).  qs byte l of the group
-        // holds four 2-bit codes at bit shift 2 j; hmask bit ib adds 0 (else -4): llama.cpp dequantize_row_q3_K.
+        // [kq] Q3_K: 32 values = two 16-value groups (scales 2 ib, 2 ib + 1, 6-bit signed centered at 32; no minimum).
+        // Half n = ib / 4 holds the qs bytes 32 n .. and the hmask byte's bits 4 n + j; shift 2 j, minus 4 when the bit
+        // is clear (llama.cpp dequantize_row_q3_K).
         const uint8_t* b = reinterpret_cast<const uint8_t*>(w);
         const int ib = (int) (w[27] >> 24), n = ib >> 2, j = ib & 3, sh = 2 * j;
-        const uint32_t a0 = w[24], a1 = w[25], tmp = w[26];
-        uint32_t aux[4];
-        aux[0] = (a0 & 0x0f0f0f0fu) | (((tmp >> 0) & 0x03030303u) << 4);
-        aux[1] = (a1 & 0x0f0f0f0fu) | (((tmp >> 2) & 0x03030303u) << 4);
-        aux[2] = ((a0 >> 4) & 0x0f0f0f0fu) | (((tmp >> 4) & 0x03030303u) << 4);
-        aux[3] = ((a1 >> 4) & 0x0f0f0f0fu) | (((tmp >> 6) & 0x03030303u) << 4);
+        uint32_t aux[4] = {w[24], w[25], w[26], 0u};
+        const uint32_t tmp = aux[2];
+        aux[2] = ((aux[0] >> 4) & 0x0f0f0f0fu) | (((tmp >> 4) & 0x03030303u) << 4);
+        aux[3] = ((aux[1] >> 4) & 0x0f0f0f0fu) | (((tmp >> 6) & 0x03030303u) << 4);
+        aux[0] = (aux[0] & 0x0f0f0f0fu) | ((tmp & 0x03030303u) << 4);
+        aux[1] = (aux[1] & 0x0f0f0f0fu) | (((tmp >> 2) & 0x03030303u) << 4);
         const int8_t* sc = reinterpret_cast<const int8_t*>(aux);
-        const uint8_t* hm = b;
+        const uint8_t* hm = b + 32 * n;
         const uint8_t* qp = b + 32 + 32 * n;
-        const uint32_t m = 1u << ib;
-        uint8_t qb[32];
+        const uint32_t bit = 4 * n + j;
+        const uint32_t adj = 0x04040404u;
 #pragma unroll
-        for (int l = 0; l < 16; ++l) qb[l] = (uint8_t) (int8_t) (((qp[l] >> sh) & 3) - ((hm[l] & m) ? 0 : 4));
-#pragma unroll
-        for (int l = 0; l < 16; ++l) qb[16 + l] = (uint8_t) (int8_t) (((qp[16 + l] >> sh) & 3) - ((hm[16 + l] & m) ? 0 : 4));
-#pragma unroll
-        for (int k = 0; k < 8; ++k)
-            q[k] = (uint32_t) qb[4 * k] | ((uint32_t) qb[4 * k + 1] << 8) |
-                   ((uint32_t) qb[4 * k + 2] << 16) | ((uint32_t) qb[4 * k + 3] << 24);
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t qw = ld32(qp + 4 * k), hw = ld32(hm + 4 * k);
+            const uint32_t u = (qw >> sh) & 0x03030303u;
+            const uint32_t set = ((hw >> bit) & 0x01010101u) * 0xFFu;   // 0xFF where the hmask bit is set
+            q[k] = ((u | 0x80808080u) - (adj & ~set)) ^ 0x80808080u;
+            const uint32_t qw2 = ld32(qp + 16 + 4 * k), hw2 = ld32(hm + 16 + 4 * k);
+            const uint32_t u2 = (qw2 >> sh) & 0x03030303u;
+            const uint32_t set2 = ((hw2 >> bit) & 0x01010101u) * 0xFFu;
+            q[4 + k] = ((u2 | 0x80808080u) - (adj & ~set2)) ^ 0x80808080u;
+        }
         const float d = half_at(w[27] & 0xffffu);
-        s0 = d * (float) sc[2 * ib];
-        s1 = d * (float) sc[2 * ib + 1];
+        s0 = d * (float) (sc[2 * ib] - 32);
+        s1 = d * (float) (sc[2 * ib + 1] - 32);
     } else if constexpr (T == T_Q5_1) {
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
@@ -2117,7 +2141,7 @@ bool gu_covered(int t) {
 #if defined(__HIPCC__)
            || (t == T_Q2_0 && dev_info().w12)   // gfx12: the native Q2_0 pack's gate/up on native_w11_kernel (64-value blocks)
            || ((t == T_Q4_K || t == T_Q5_K) && kq_on())   // the gfx11 kernels only
-           || (q3k_on() && (t == T_Q3_K || t == T_Q2_0))   // [kq] GSQ-RCO Q3_K gate/up
+           || (q3k_on() && (t == T_Q3_K || t == T_Q2_K || t == T_Q2_0))   // [kq] GSQ-RCO Q3_K gate/up
 #endif
         ;
 }
@@ -2125,7 +2149,7 @@ bool d_covered(int t) {
     return t == T_Q2_0 || t == T_IQ4_NL
 #if defined(__HIPCC__)
            || ((t == T_Q5_1 || t == T_Q8_0) && kq_on())
-           || (q3k_on() && t == T_Q3_K)   // [kq] GSQ-RCO Q3_K down
+           || (q3k_on() && (t == T_Q3_K || t == T_Q2_K))   // [kq] GSQ-RCO Q3_K down
 #endif
         ;
 }
@@ -2235,8 +2259,9 @@ bool q3k_pair_shape(int gu_type, int d_type) {
     if constexpr (!kKqDown) return false;
     if (!q3k_on()) return false;
     if (GU_ROWS_K != 2048 || D_ROWS_K != 512) return false;
-    // [kq] the Q3_K layers first: gate/up Q3_K or Q2_0, down Q3_K (Q2_K gate/down not ported yet)
-    return d_type == T_Q3_K && (gu_type == T_Q3_K || gu_type == T_Q2_0);
+    // [kq] the Q3_K layers: gate/up Q3_K or Q2_K or Q2_0, down Q3_K or Q2_K
+    return (d_type == T_Q3_K || d_type == T_Q2_K) &&
+           (gu_type == T_Q3_K || gu_type == T_Q2_K || gu_type == T_Q2_0);
 #else
     (void) gu_type; (void) d_type;
     return false;
@@ -2521,6 +2546,10 @@ void experts_native_f16(const Batch& b, const NativeGeom& g, int n_expert, int64
         std::fprintf(stderr, "prefill fused experts (FP16): types %d / %d are not covered here\n", g.gu_type, g.d_type);
         std::exit(1);
     }
+    if (g.gu_type == T_Q3_K && q3k_on()) {   // [kq] one line: the Q3_K FP16 pair path is the one that ran
+        static bool logged = false;
+        if (!logged) logged = true, std::fprintf(stderr, "strata: GSQ Q3_K FP16 pair active (%d/%d)\n", g.gu_type, g.d_type);
+    }
     static const int occ = [] {   // blocks per WGP (STRATA_PF_F16_OCC, an experiment knob)
         const char* v = std::getenv("STRATA_PF_F16_OCC");
         return v != nullptr && std::atoi(v) > 0 ? std::atoi(v) : 2;
@@ -2589,6 +2618,9 @@ void experts_native_f16(const Batch& b, const NativeGeom& g, int n_expert, int64
         case T_IQ3_S: STRATA_NH_GU(T_IQ3_S); break;
         case T_Q4_K: STRATA_NH_GU(T_Q4_K); break;
         case T_Q5_K: STRATA_NH_GU(T_Q5_K); break;
+        case T_Q3_K: STRATA_NH_GU(T_Q3_K); break;   // [kq] GSQ-RCO Q3_K gate/up (opt-in STRATA_PF_Q3K_PAIR=1)
+        case T_Q2_K: STRATA_NH_GU(T_Q2_K); break;   // [kq] Q2_K gate/up (layers whose down is Q3_K)
+        case T_Q2_0: STRATA_NH_GU(T_Q2_0); break;   // [kq] Q2_0 gate/up (layer 0 of the Q3_K pack)
 #if STRATA_FUSED_GEO_SEL
         case T_Q6_K: if constexpr (kKqDown) { STRATA_NH_GU(T_Q6_K); break; } [[fallthrough]];   // [claude 12-14] q6pf
         case T_Q8_0: if constexpr (kKqDown) { STRATA_NH_GU(T_Q8_0); break; } [[fallthrough]];   // [claude 12-13] q8pf
@@ -2605,6 +2637,24 @@ void experts_native_f16(const Batch& b, const NativeGeom& g, int n_expert, int64
     // [claude] q4pf: the K-quant downs (a generic lambda, so a shape without whole super-blocks along n_ff instantiates none)
     auto kq_down = [&](auto on) -> bool {
         if constexpr (decltype(on)::value) {
+            // [kq] Q3_K down (GSQ-RCO Q3_K: down Q3_K, gate/up Q3_K or Q2_0)
+            // [kq] Q2_K down (GSQ-RCO Q3_K: layers with a Q2_K down)
+            if (g.d_type == T_Q2_K && q3k_on()) {
+                if (!pd || !q3k_pair_shape(g.gu_type, g.d_type)) {
+                    std::fprintf(stderr, "Q2_K down requires the FP16 pair kernel (STRATA_PF_F16=2, pairs=3)\n");
+                    std::exit(1);
+                }
+                STRATA_NH_D(T_Q2_K);
+                return true;
+            }
+            if (g.d_type == T_Q3_K && q3k_on()) {
+                if (!pd || !q3k_pair_shape(g.gu_type, g.d_type)) {
+                    std::fprintf(stderr, "Q3_K down requires the FP16 pair kernel (STRATA_PF_F16=2, pairs=3)\n");
+                    std::exit(1);
+                }
+                STRATA_NH_D(T_Q3_K);
+                return true;
+            }
             if (g.d_type == T_Q4_K) {
                 if (!pd || !kq_pair_shape(g.gu_type, g.d_type)) {
                     std::fprintf(stderr, "experimental Q4_K down requires the FP16 pair kernel\n");
