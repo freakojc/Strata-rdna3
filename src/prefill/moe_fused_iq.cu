@@ -108,7 +108,9 @@ constexpr int T_IQ2_XXS = GGML_TYPE_IQ2_XXS, T_IQ2_XS = GGML_TYPE_IQ2_XS, T_IQ2_
               // the H epilogue write it for every path; no other format reads it)
               T_Q4_K = GGML_TYPE_Q4_K, T_Q5_K = GGML_TYPE_Q5_K, T_Q5_1 = GGML_TYPE_Q5_1, T_Q8_0 = GGML_TYPE_Q8_0,
               // [claude] q4pf: Qwen4-35B-A3B's down formats (Q5_K, Q6_K; K = n_ff 512 = two super-blocks), FP16 pair kernel only
-              T_Q6_K = GGML_TYPE_Q6_K, T_IQ1_M = GGML_TYPE_IQ1_M;
+              T_Q6_K = GGML_TYPE_Q6_K, T_IQ1_M = GGML_TYPE_IQ1_M,
+              // [kq] GSQ-RCO K-quants: Q3_K gate/down (110 B block: hmask[32], qs[64], scales[12], d)
+              T_Q2_K = GGML_TYPE_Q2_K, T_Q3_K = GGML_TYPE_Q3_K;
 static_assert(sizeof(block_iq1_m) == 56, "IQ1_M block layout");
 static_assert(sizeof(block_q6_K) == 210, "the Q6_K block this file decodes");
 static_assert(sizeof(block_iq2_xxs) == 66 && sizeof(block_iq2_xs) == 74 && sizeof(block_iq2_s) == 82 &&
@@ -121,12 +123,13 @@ static_assert(sizeof(block_iq2_xxs) == 66 && sizeof(block_iq2_xs) == 74 && sizeo
 __host__ __device__ constexpr int block_bytes(int t) {
     return t == T_IQ1_M ? 56 : t == T_IQ2_XXS ? 66 : t == T_IQ2_XS ? 74 : t == T_IQ2_S ? 82 : t == T_IQ3_XXS ? 98 : t == T_IQ3_S ? 110
          : t == T_IQ4_XS ? 136 : t == T_Q4_K ? 144 : t == T_Q5_K ? 176 : t == T_Q5_1 ? 24 : t == T_Q8_0 ? 34
-         : t == T_Q6_K ? 210 : 18;
+         : t == T_Q6_K ? 210 : t == T_Q3_K ? 110 : t == T_Q2_K ? 84 : 18;
 }
 // the formats with a minimum (w = d q + m), and the raw words a sub-block's load stage holds
 __host__ __device__ constexpr bool has_min(int t) { return t == T_Q4_K || t == T_Q5_K || t == T_Q5_1; }
 __host__ __device__ constexpr int raw_words(int t) {
-    return t == T_Q4_K ? 10 : t == T_Q5_K ? 18 : t == T_Q6_K ? 18 : t == T_Q5_1 ? 6 : t == T_Q8_0 ? 9 : 5;
+    return t == T_Q4_K ? 10 : t == T_Q5_K ? 18 : t == T_Q6_K ? 18 : t == T_Q5_1 ? 6 : t == T_Q8_0 ? 9
+         : t == T_Q3_K ? 28 : 5;
 }
 // [claude] q4pf: the formats read a 256-value super-block at a time along K (a down in one of them needs n_ff % 256 == 0)
 __host__ __device__ constexpr bool kq_sb(int t) { return t == T_Q4_K || t == T_Q5_K || t == T_Q6_K; }
@@ -378,6 +381,12 @@ template <int T, int NW> __device__ __forceinline__ void load_unit(const uint8_t
         for (int k = 0; k < 8; ++k) { w[k] = ld32a(ql + 4 * k); w[8 + k] = ld32a(qh + 4 * k); }
         w[16] = ld16(bp + 208) | ((uint32_t) ld16(bp + 192 + 8 * n + 2 * j) << 16);
         w[17] = (uint32_t) (4 * (j >> 1)) | ((uint32_t) (2 * j) << 8);
+    } else if constexpr (T == T_Q3_K) {
+        // [kq] Q3_K (110 B): hmask[32], qs[64], scales[12], d at 108.  The block is copied whole (27 words);
+        // the sub-block ib goes in the spare high byte of the last word (convert reads it).
+#pragma unroll
+        for (int k = 0; k < 27; ++k) w[k] = ld32(bp + 4 * k);
+        w[27] = (uint32_t) ld16(bp + 108) | ((uint32_t) ib << 24);
     } else if constexpr (T == T_Q5_1) {   // d, m, qh, qs[16]
 #pragma unroll
         for (int k = 0; k < 4; ++k) w[k] = ld32a(bp + 8 + 4 * k);
@@ -423,6 +432,33 @@ __device__ __forceinline__ void convert(const uint32_t (&w)[NW], const uint8_t* 
         const float d = half_at(w[16]);
         s0 = d * (float) (int8_t) (w[16] >> 16);
         s1 = d * (float) (int8_t) (w[16] >> 24);
+    } else if constexpr (T == T_Q3_K) {
+        // [kq] Q3_K: 32 values = two 16-value groups (scales 2 ib, 2 ib + 1; no minimum).  qs byte l of the group
+        // holds four 2-bit codes at bit shift 2 j; hmask bit ib adds 0 (else -4): llama.cpp dequantize_row_q3_K.
+        const uint8_t* b = reinterpret_cast<const uint8_t*>(w);
+        const int ib = (int) (w[27] >> 24), n = ib >> 2, j = ib & 3, sh = 2 * j;
+        const uint32_t a0 = w[24], a1 = w[25], tmp = w[26];
+        uint32_t aux[4];
+        aux[0] = (a0 & 0x0f0f0f0fu) | (((tmp >> 0) & 0x03030303u) << 4);
+        aux[1] = (a1 & 0x0f0f0f0fu) | (((tmp >> 2) & 0x03030303u) << 4);
+        aux[2] = ((a0 >> 4) & 0x0f0f0f0fu) | (((tmp >> 4) & 0x03030303u) << 4);
+        aux[3] = ((a1 >> 4) & 0x0f0f0f0fu) | (((tmp >> 6) & 0x03030303u) << 4);
+        const int8_t* sc = reinterpret_cast<const int8_t*>(aux);
+        const uint8_t* hm = b;
+        const uint8_t* qp = b + 32 + 32 * n;
+        const uint32_t m = 1u << ib;
+        uint8_t qb[32];
+#pragma unroll
+        for (int l = 0; l < 16; ++l) qb[l] = (uint8_t) (int8_t) (((qp[l] >> sh) & 3) - ((hm[l] & m) ? 0 : 4));
+#pragma unroll
+        for (int l = 0; l < 16; ++l) qb[16 + l] = (uint8_t) (int8_t) (((qp[16 + l] >> sh) & 3) - ((hm[16 + l] & m) ? 0 : 4));
+#pragma unroll
+        for (int k = 0; k < 8; ++k)
+            q[k] = (uint32_t) qb[4 * k] | ((uint32_t) qb[4 * k + 1] << 8) |
+                   ((uint32_t) qb[4 * k + 2] << 16) | ((uint32_t) qb[4 * k + 3] << 24);
+        const float d = half_at(w[27] & 0xffffu);
+        s0 = d * (float) sc[2 * ib];
+        s1 = d * (float) sc[2 * ib + 1];
     } else if constexpr (T == T_Q5_1) {
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
@@ -2060,6 +2096,14 @@ bool kq_on() {
     }();
     return on;
 }
+// [kq] STRATA_PF_Q3K_PAIR=1: the Q3_K gate/up and down on native_w11_kernel (convert/load_unit above).
+bool q3k_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_PF_Q3K_PAIR");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
 // STRATA_PF_F16=1 (gfx11): the formats native_f16_kernel takes (the K-quants are moe_f16_kq.cu's)
 bool f16_gu(int t) {
     return t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ2_S || t == T_IQ3_XXS || t == T_IQ3_S || t == T_IQ4_XS;
@@ -2073,6 +2117,7 @@ bool gu_covered(int t) {
 #if defined(__HIPCC__)
            || (t == T_Q2_0 && dev_info().w12)   // gfx12: the native Q2_0 pack's gate/up on native_w11_kernel (64-value blocks)
            || ((t == T_Q4_K || t == T_Q5_K) && kq_on())   // the gfx11 kernels only
+           || (q3k_on() && (t == T_Q3_K || t == T_Q2_0))   // [kq] GSQ-RCO Q3_K gate/up
 #endif
         ;
 }
@@ -2080,6 +2125,7 @@ bool d_covered(int t) {
     return t == T_Q2_0 || t == T_IQ4_NL
 #if defined(__HIPCC__)
            || ((t == T_Q5_1 || t == T_Q8_0) && kq_on())
+           || (q3k_on() && t == T_Q3_K)   // [kq] GSQ-RCO Q3_K down
 #endif
         ;
 }
@@ -2184,10 +2230,23 @@ bool gsq_extra_pair_shape(int gu_type, int d_type) {
     return false;
 #endif
 }
+bool q3k_pair_shape(int gu_type, int d_type) {
+#if defined(__HIPCC__)
+    if constexpr (!kKqDown) return false;
+    if (!q3k_on()) return false;
+    if (GU_ROWS_K != 2048 || D_ROWS_K != 512) return false;
+    // [kq] the Q3_K layers first: gate/up Q3_K or Q2_0, down Q3_K (Q2_K gate/down not ported yet)
+    return d_type == T_Q3_K && (gu_type == T_Q3_K || gu_type == T_Q2_0);
+#else
+    (void) gu_type; (void) d_type;
+    return false;
+#endif
+}
 bool kq_pair_shape(int gu_type, int d_type) {
 #if defined(__HIPCC__)
     if constexpr (!kKqDown) return false;
     if (gsq_iq3s_pair_shape(gu_type, d_type) || gsq_extra_pair_shape(gu_type, d_type)) return true;
+    if (q3k_pair_shape(gu_type, d_type)) return true;
     // [claude 12-13] q8pf: Qwen4 Q8_0 experts (gate/up and down Q8_0) on the same FP16 pair kernels (FP16 activations,
     // the weights decoded in the kernel - no int8 activation step)
     static const bool q8 = [] { const char* v = std::getenv("STRATA_PF_Q8_PAIRS"); return v == nullptr || v[0] != '0'; }();
@@ -2353,6 +2412,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             case T_IQ3_XXS: STRATA_NW_GU(T_IQ3_XXS); break;
             case T_IQ3_S: STRATA_NW_GU(T_IQ3_S); break;
             case T_Q2_0: STRATA_NW_GU(T_Q2_0); break;
+            case T_Q3_K: if (q3k_on()) { STRATA_NW_GU(T_Q3_K); break; }
             case T_Q4_K: STRATA_NW_GU(T_Q4_K); break;
             case T_Q5_K: STRATA_NW_GU(T_Q5_K); break;
             default: STRATA_NW_GU(T_IQ4_XS); break;
@@ -2367,6 +2427,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             else STRATA_F16_LAUNCH(T_IQ4_NL, false, f16::D_NFB, ha8, nullptr, dm);
         }
         else if (g.d_type == T_Q2_0) STRATA_NW_D(T_Q2_0);
+        else if (g.d_type == T_Q3_K && q3k_on()) STRATA_NW_D(T_Q3_K);
         else if (g.d_type == T_Q5_1) STRATA_NW_D(T_Q5_1);
         else if (g.d_type == T_Q8_0) STRATA_NW_D(T_Q8_0);
         else STRATA_NW_D(T_IQ4_NL);
