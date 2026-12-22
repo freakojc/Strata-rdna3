@@ -398,6 +398,9 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
         y += (size_t) f * S * h_v;
         T = grp.ntok[gi];
         n_keep = grp.keep[gi];
+#if __has_include("strata/core/geometry_selected.hpp")
+        if constexpr (Q) xq += (size_t) f * S * h_v / 32;   // [claude 12-18] the group's rows of the window's q8_1 (xq points at row 0)
+#endif
     }
     __shared__ float sk[2][S], sq[2][S];
     __shared__ float red_kv[RG][S];
@@ -927,8 +930,15 @@ void mtp_top2(const float* logits, int64_t nv, const int32_t* row_dev, const int
 }
 void mtp_select(const float* R_src, int64_t R_stride, const int32_t* ids, const int32_t* row_dev, float* R_dst,
                 int32_t* tok_dst, int32_t* out, int j, void* stream, const float* probs, float* out_p) {
-    mtp_select_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(R_src, R_stride, ids, row_dev, R_dst, tok_dst, out, j,
-                                                            probs, out_p);
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude 12-20] mtpport: the row copy (HC x n_embd floats) over up to 16 blocks instead of one (9 -> ~2 us a step); R_dst
+    // is read only by later kernels on this stream, the host only the token block 0 writes after its own part - the same bytes
+    const int nb = (int) std::min<int64_t>(16, std::max<int64_t>(1, R_stride / 1024));
+#else
+    const int nb = 1;
+#endif
+    mtp_select_kernel<<<nb, 256, 0, (cudaStream_t) stream>>>(R_src, R_stride, ids, row_dev, R_dst, tok_dst, out, j,
+                                                             probs, out_p);
     check("mtp_select");
 }
 
@@ -1073,6 +1083,80 @@ bool q4_head_argmax_part_nf(const float* logits, int n_rows, int n, int base, in
     q4f_argmax_nf_kernel<<<dim3((unsigned) kQ4ArgBlocks, (unsigned) n_rows), kQ4ArgThreads, 0, (cudaStream_t) stream>>>(
         logits, n, (Q4ArgRow*) scratch, nullptr, flags, vi, base, sentinel);
     check("q4_head_argmax_part_nf");
+    return true;
+}
+// [claude 12-20] mtpport: q4f_argmax_nf's pick (bitwise: the same blocks, slices and merge) and row_top_prob's 1 / sum exp(l - max)
+// in the same launch: each block also sums exp(l - its max) over its slice (still in cache) and leaves it in Q4ArgRow::bad;
+// the last block merges sum_b s_b * exp(m_b - m).  Another summation order than the one-block row_top_prob (the drafter's
+// min-p cut may round differently: exact, deterministic).
+__device__ __forceinline__ float q4_block_sum0(float s) {   // the block's sum in thread 0
+    __shared__ float ps[32];
+    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    if ((threadIdx.x & 31) == 0) ps[threadIdx.x >> 5] = s;
+    __syncthreads();
+    float t = 0.0f;
+    if (threadIdx.x == 0) for (int w = 0; w < (int) (blockDim.x >> 5); ++w) t += ps[w];
+    return t;
+}
+__global__ void __launch_bounds__(kQ4ArgThreads) q4f_argmax_prob_kernel(const float* __restrict__ logits, int n, Q4ArgRow* __restrict__ rows,
+                                                                      int32_t* __restrict__ out, float* __restrict__ probs) { STRATA_KACQ();
+    const int row = (int) blockIdx.y, b = (int) blockIdx.x;
+    Q4ArgRow* r = rows + row;
+    const float* l = logits + (size_t) row * n;
+    const int per = (n + kNonfiniteBlocks - 1) / kNonfiniteBlocks, sub = (per + kQ4Sub - 1) / kQ4Sub;
+    const int c0 = (b / kQ4Sub) * per, cend = min(n, c0 + per);
+    const int lo = min(cend, c0 + (b % kQ4Sub) * sub), hi = min(cend, lo + sub);
+    float bv = __int_as_float(0xff800000);
+    int bi = n;
+    for (int v = lo + (int) threadIdx.x; v < hi; v += kQ4ArgThreads) {
+        const float x = l[v];
+        if (x > bv) { bv = x; bi = v; }
+    }
+    q4_arg_block(bv, bi, n);
+    __shared__ float bm;
+    if (threadIdx.x == 0) bm = bv;
+    __syncthreads();
+    const float m = bm;
+    float se = 0.0f;
+    if (m > __int_as_float(0xff800000))
+        for (int v = lo + (int) threadIdx.x; v < hi; v += kQ4ArgThreads) se += __expf(l[v] - m);
+    se = q4_block_sum0(se);
+    __shared__ bool last;
+    if (threadIdx.x == 0) {
+        r->v[b] = bv;
+        r->i[b] = bi;
+        r->bad[b] = __float_as_int(se);
+        __threadfence();
+        last = atomicAdd(&r->counter, 1u) == (unsigned) (kQ4ArgBlocks - 1);
+    }
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    bv = __int_as_float(0xff800000);
+    bi = n;
+    float vb = __int_as_float(0xff800000), sb = 0.0f;
+    if ((int) threadIdx.x < kQ4ArgBlocks) {
+        vb = bv = ((volatile const float*) r->v)[threadIdx.x];
+        bi = ((volatile const int*) r->i)[threadIdx.x];
+        sb = __int_as_float(((volatile const int*) r->bad)[threadIdx.x]);
+    }
+    q4_arg_block(bv, bi, n);
+    __shared__ float gm;
+    if (threadIdx.x == 0) gm = bv;
+    __syncthreads();
+    const float tot = q4_block_sum0(vb > __int_as_float(0xff800000) ? sb * __expf(vb - gm) : 0.0f);
+    if (threadIdx.x == 0) {
+        out[row] = bi < n ? bi : 0;
+        probs[row] = 1.0f / tot;
+        r->counter = 0;
+    }
+}
+bool q4_argmax_prob_nf(const float* logits, int n_rows, int n, void* scratch, int32_t* out, float* probs, void* stream) {
+    static const bool on = [] { const char* v = std::getenv("STRATA_MTP_ARGPROB"); return v == nullptr || v[0] != '0'; }();
+    if (!on || n_rows <= 0 || n < kQ4ArgBlocks || !logits || !scratch || !out || !probs || !stream) return false;
+    q4f_argmax_prob_kernel<<<dim3((unsigned) kQ4ArgBlocks, (unsigned) n_rows), kQ4ArgThreads, 0, (cudaStream_t) stream>>>(
+        logits, n, (Q4ArgRow*) scratch, out, probs);
+    check("q4_argmax_prob_nf");
     return true;
 }
 namespace {
@@ -1418,6 +1502,12 @@ void gdn_conv_ab_multi(const float* history, const float* qkv, const float* conv
         case 4: gdn_conv_ab_kernel<4, true><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
         case 5: gdn_conv_ab_kernel<5, true><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
         case 6: gdn_conv_ab_kernel<6, true><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
+#if __has_include("strata/core/geometry_selected.hpp")
+        case 7: gdn_conv_ab_kernel<7, true><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;   // [claude 12-15] exact 7/8 (per-row arithmetic as the generic loop)
+        case 8: gdn_conv_ab_kernel<8, true><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
+        case 9: case 10: case 11: case 12: case 13: case 14: case 15: case 16:   // [claude 12-15] W32: the 16-row kernel as before
+            gdn_conv_ab_kernel<16, false><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
+#endif
         default: gdn_conv_ab_kernel<kVerifyMaxT, false><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
     }
     check("gdn_conv_ab_multi");
@@ -1453,7 +1543,7 @@ void gdn_conv_ab_groups(const GdnConvGroups& groups, const float* qkv, const flo
                         float eps, bool commit, const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt,
                         const float* ssm_a, float* gate, float* beta, int n_embd, int h_v, int n_rows, void* stream) {
     if (!qkv || !conv_w || !h || channels % S != 0 || n_rows < 1 || n_rows > kVerifyMaxT || n_rows > 32 || n_embd % 8 != 0 ||
-        groups.n < 1 || groups.n > 8) {
+        groups.n < 1 || groups.n > kGdnSlotsMax) {
         std::fprintf(stderr, "gdn_conv_ab_groups: invalid arguments\n");
         std::exit(1);
     }
@@ -1542,7 +1632,7 @@ bool gdn_commit_slots(const GdnCommitSlots& g, int64_t state_stride, const float
         const char* off = std::getenv("STRATA_COMMIT_SLOTS");
         return (sp && sp[0] == '1') || (cs && cs[0] == '0') || (dbg && dbg[0] == '1') || (off && off[0] == '0');
     }();
-    if (per_layer || g.n < 1 || g.n > 8 || n_layers <= 0 || n_layers * g.n > 65535 || h_v <= 0 || h_k <= 0 || h_v % h_k != 0) return false;
+    if (per_layer || g.n < 1 || g.n > kGdnSlotsMax || n_layers <= 0 || n_layers * g.n > 65535 || h_v <= 0 || h_k <= 0 || h_v % h_k != 0) return false;
     cudaStream_t st = (cudaStream_t) stream;
     gdn_conv_commit_slots_kernel<<<dim3((unsigned) ((conv_channels + 255) / 256), (unsigned) (n_layers * g.n)), 256, 0, st>>>(
         g, (long long) state_stride, qkv, (long long) qkv_stride, conv_channels);
@@ -1569,6 +1659,12 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
         case 4: gdn_ab_multi_kernel<4, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
         case 5: gdn_ab_multi_kernel<5, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
         case 6: gdn_ab_multi_kernel<6, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
+#if __has_include("strata/core/geometry_selected.hpp")
+        case 7: gdn_ab_multi_kernel<7, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;   // [claude 12-15] exact 7/8 (per-row arithmetic as the generic loop)
+        case 8: gdn_ab_multi_kernel<8, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
+        case 9: case 10: case 11: case 12: case 13: case 14: case 15: case 16:   // [claude 12-15] W32: the 16-row kernel as before
+            gdn_ab_multi_kernel<16, false><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
+#endif
         default: gdn_ab_multi_kernel<kVerifyMaxT, false><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
     }
     check("gdn_ab_multi");
@@ -1576,8 +1672,12 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
 
 void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_channels, const float* gate, const float* beta,
                           const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, bool commit,
+#if __has_include("strata/core/geometry_selected.hpp")
+                          void* stream, void* xq_out) {
+#else
                           void* stream) {
-    if (groups.n < 1 || groups.n > 8 || !h || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v % h_k) {
+#endif
+    if (groups.n < 1 || groups.n > kGdnSlotsMax || !h || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v % h_k) {
         std::fprintf(stderr, "gdn_step_norm_groups: invalid arguments\n");
         std::exit(1);
     }
@@ -1589,6 +1689,21 @@ void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_chan
     const dim3 g1((unsigned) h_v, (unsigned) groups.n), b1(S, RG);
     // the kernel gdn_step_norm_multi picks for these calls: a window's rows (all outputs, no keep) or a commit of
     // one-row groups (keep, t_out_begin 0)
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude 12-18] xq_out (row 0 of the window): the outputs' q8_1 stored by the kernel (the solo path's exact store), so the
+    // caller's separate quantize launch goes (Codex c600 #8; one launch per GDN layer)
+    if (xq_out != nullptr) {
+        GdnQ81* const xq = static_cast<GdnQ81*>(xq_out);
+        if (commit)
+            gdn_step_norm_multi_kernel<false, true><<<g1, b1, 0, (cudaStream_t) stream>>>(
+                nullptr, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, 0, nullptr, 0, xq, groups);
+        else
+            gdn_step_norm_multi_kernel<true, true><<<g1, b1, 0, (cudaStream_t) stream>>>(
+                nullptr, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, 0, nullptr, 0, xq, groups);
+        check("gdn_step_norm_groups");
+        return;
+    }
+#endif
     if (commit)
         gdn_step_norm_multi_kernel<false, false><<<g1, b1, 0, (cudaStream_t) stream>>>(
             nullptr, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, 0, nullptr, 0, nullptr, groups);
@@ -1613,6 +1728,12 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
     if (split && (t_out_begin >= n_tok || n_tok - t_out_begin >= 2)) {
         const dim3 grid((unsigned) h_v, S / GS_COLS), block(GS_COLS, RG);
         if (t_out_begin >= n_tok) {   // no outputs (the commit): the state only
+#if __has_include("strata/core/geometry_selected.hpp")
+            if (n_tok <= 16)   // [claude 12-15] W32: the 16-row kernel as before
+                gdn_state_replay_kernel<16><<<grid, block, 0, (cudaStream_t) stream>>>(
+                    state, h, conv_channels, gate, beta, h_k, h_v, n_tok, n_keep);
+            else
+#endif
             gdn_state_replay_kernel<kVerifyMaxT><<<grid, block, 0, (cudaStream_t) stream>>>(
                 state, h, conv_channels, gate, beta, h_k, h_v, n_tok, n_keep);
         } else {
@@ -1755,18 +1876,35 @@ namespace {
 // one thread per window entry: up to kVerifyMaxT tokens x 10 routed experts (80), so 128 (#646 had 64: a window of
 // 7+ tokens lost its last entries)
 // [claude 12-15] W16: 16 rows x 10 = 160 entries -> 256 threads (8 warps) in the q4_lite build; 128 elsewhere (as it was)
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude 12-15] W32: 32 rows x 10 = 320 entries -> a 512-thread instantiation, launched only for windows of more than 256
+// entries (the 128/256-thread kernel stays the one every narrower window runs)
+constexpr int kResidentPlanMax = kVerifyMaxT * 10 <= 128 ? 128 : 256;
+constexpr int kResidentPlanWide = kVerifyMaxT * 10 <= 256 ? kResidentPlanMax : 512;
+static_assert(kVerifyMaxT * 10 <= kResidentPlanWide, "resident_plan: one thread per entry");
+// the parallel scan keeps one partial sum per warp and packs (entries << 16 | groups) in an int
+static_assert(kResidentPlanWide <= 512 && kResidentPlanMax % 32 == 0, "resident_plan: at most 16 warps");
+static_assert(kResidentPlanWide < 32768, "resident_plan: the packed entry count must stay below 2^15");
+#define STRATA_RP_TEMPLATE template <int kResidentPlanMax>
+#define STRATA_RP_WARPS constexpr int kResidentPlanWarps = kResidentPlanMax / 32;
+#else
 constexpr int kResidentPlanMax = kVerifyMaxT * 10 <= 128 ? 128 : 256;
 constexpr int kResidentPlanWarps = kResidentPlanMax / 32;
 static_assert(kVerifyMaxT * 10 <= kResidentPlanMax, "resident_plan: one thread per entry");
 // the parallel scan keeps one partial sum per warp in s_wsum[4] and packs (entries << 16 | groups) in an int
 static_assert(kResidentPlanMax <= 256 && kResidentPlanMax % 32 == 0, "resident_plan: at most 8 warps");
 static_assert(kResidentPlanMax < 32768, "resident_plan: the packed entry count must stay below 2^15");
+#define STRATA_RP_TEMPLATE
+#define STRATA_RP_WARPS
+#endif
+STRATA_RP_TEMPLATE
 __global__ void __launch_bounds__(kResidentPlanMax) resident_plan_kernel(const int32_t* __restrict__ ids, int n, int k, const int32_t* __restrict__ res,
                                      int n_expert, const uint8_t* cache_base, const unsigned long long* slot_off,
                                      long long blob, int32_t* __restrict__ pl, long long capx, uint32_t* skip,
                                      uint32_t ring, volatile uint32_t* plan_err, bool partial) { STRATA_KACQ();
     __shared__ int32_t s_ids[kResidentPlanMax];
     __shared__ int32_t s_excl[kResidentPlanMax];
+    STRATA_RP_WARPS
     __shared__ int32_t s_wsum[kResidentPlanWarps];
     __shared__ int s_bad;
     const int tid = threadIdx.x;
@@ -1952,8 +2090,17 @@ __global__ void copy_or_zero_kernel(float4* __restrict__ dst, const volatile flo
 void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                    const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
                    long long capx, uint32_t* skip, uint32_t ring, void* stream, uint32_t* plan_err, bool partial) {
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (kResidentPlanWide > kResidentPlanMax && n_entries > kResidentPlanMax)   // [claude 12-15] W32
+        resident_plan_kernel<kResidentPlanWide><<<1, kResidentPlanWide, 0, (cudaStream_t) stream>>>(ids, n_entries, k, res_layer, n_expert, cache_base, slot_off,
+                                                                  blob, plan, capx, skip, ring, plan_err, partial);
+    else
+    resident_plan_kernel<kResidentPlanMax><<<1, kResidentPlanMax, 0, (cudaStream_t) stream>>>(ids, n_entries, k, res_layer, n_expert, cache_base, slot_off,
+                                                              blob, plan, capx, skip, ring, plan_err, partial);
+#else
     resident_plan_kernel<<<1, kResidentPlanMax, 0, (cudaStream_t) stream>>>(ids, n_entries, k, res_layer, n_expert, cache_base, slot_off,
                                                               blob, plan, capx, skip, ring, plan_err, partial);
+#endif
     check("resident_plan");
 }
 void wait_flag_ge_or(const uint32_t* flag, uint32_t value, const uint32_t* skip, void* stream) {
@@ -2331,5 +2478,10 @@ __global__ void own_dispatch_probe_kernel(unsigned long long* out) {
 }
 }  // namespace
 void own_dispatch_probe(unsigned long long* out, cudaStream_t stream) { own_dispatch_probe_kernel<<<1, 32, 0, stream>>>(out); }
+namespace {   // [claude 12-21] rel21b: the stream registry's queue probe (hip_compat/cuda_runtime.h strata_streams)
+struct StreamProbeReg {
+    StreamProbeReg() { strata_streams::g_probe = [](unsigned long long* o, hipStream_t s) { own_dispatch_probe(o, s); }; }
+} g_stream_probe_reg;
+}  // namespace
 }  // namespace strata::kernels
 #endif

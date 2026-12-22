@@ -32,6 +32,8 @@
 
 #if __has_include("strata/core/geometry_selected.hpp")
 #include "strata/kernels/dflash2.hpp"   // [claude] q4dfuse: Df2Mat
+#include <memory>
+#include <mutex>
 #endif
 
 namespace strata::core {
@@ -78,6 +80,18 @@ public:
     int64_t eager_rounds = 0;   ///< rounds run without their graph because the ring's valid rows started above the window's start
     /// Context rows without a draft: `n` rows of taps (device, [n][5 * n_embd]) for positions pos0 ... pos0 + n - 1.
     bool context(const float* taps_dev, int64_t n, int64_t pos0, std::string& err);
+#if __has_include("strata/core/geometry_selected.hpp")
+    /// [claude 12-19] context() without its host wait (n <= kRows): the same kernels on the same stream, then ctx_event() recorded,
+    /// all on `s` - the stream that next writes `taps_dev` (no cross-stream wait: 12-19 one C16 run hung with one); this drafter's next call that stages
+    /// h_meta_ waits for it on the host (ctx_wait) - by then long done.  --batch plain windows: the GPU no longer idles for it.
+    bool context_async(const float* taps_dev, int64_t n, int64_t pos0, cudaStream_t s, std::string& err);   // on stream s
+    cudaEvent_t ctx_event() const { return ctx_ev_; }
+    /// [claude 12-19] also every clone's pending pass (clones share this drafter's scratch: Fable review 12-19)
+    void ctx_wait() {
+        if (ctx_pending_) { cudaEventSynchronize(ctx_ev_); ctx_pending_ = false; }
+        for (Dflash2Drafter* c : clones_) if (c->ctx_pending_) { cudaEventSynchronize(c->ctx_ev_); c->ctx_pending_ = false; }
+    }
+#endif
     /// One round: the new context rows (n_new in 1..8: the committed window rows, taps device [n_new][5 * n_embd], positions pos0 ...),
     /// then the block for `anchor` (the last committed token, at pos0 + n_new).  `drafts` / `probs` get kDrafts entries (the
     /// selector's pick and its probability).  The taps pointer must be the same device buffer on every call (graphs are captured on it).
@@ -125,6 +139,11 @@ public:
     /// `max_rows`: an upper bound of the head's rows known before bind (the target's vocabulary); set_wide checks the bound head fits
     uint64_t wide_bytes(int64_t max_rows) const;
     bool set_wide(int idx, uint64_t stride, int64_t max_rows, std::string& err);
+#if __has_include("strata/core/geometry_selected.hpp")
+    /// [claude 12-19] the batch slots' cache slots are the batch's (true) or the experts' (false): STRATA_DF2_SLOT_GUARD=1 checks slot drafters' writes
+    static void set_slots_owned(bool owned);
+    bool capture_ctx_once(int n, std::string& err);   ///< [claude 12-19] one attempt of capture_ctx
+#endif
 #endif
     uint64_t vram_bytes() const { return vram_; }
     int64_t n_draft_vocab() const { return n_dvocab_; }
@@ -217,6 +236,24 @@ private:
     int wide_idx_ = 0;
     uint64_t wide_stride_ = 0;
     cudaGraphExec_t exec_post_ = nullptr;   ///< top-k + selector over this clone's logits (wide rounds)
+    // [claude 12-19] the draft head's context ring (STRATA_DF2_RING=R with a vocabulary file): the gathered head holds the file's
+    // tokens + the control tokens (static) and R slots that take the tokens the session sees (prompt and replies), oldest out.
+    // Shared by a drafter and its clones; the rows move in ring_flush, on the round's stream, before its graph.
+    struct Ring {
+        std::mutex mu;
+        std::vector<int32_t> slot_of;    ///< token -> slot (-1: not in the head)
+        std::vector<int32_t> slot_tok;   ///< slot -> token
+        std::vector<int32_t> pend;       ///< (slot, token) pairs not on the GPU yet
+        int64_t n_static = 0, cap = 0, next = 0, moved = 0;
+        const void* full = nullptr;      ///< the whole head (rows by token id)
+        int64_t row_bytes = 0;
+        int32_t* h_pairs = nullptr;      ///< pinned, mapped: the pairs the scatter reads
+        int32_t* d_pairs = nullptr;
+        cudaEvent_t done = nullptr;      ///< the last scatter finished reading h_pairs
+    };
+    std::shared_ptr<Ring> ring_;
+    void ring_note(const int32_t* tok, int64_t n);
+    bool ring_flush(cudaStream_t s);
 public:
     int64_t full_rounds = 0;        ///< rounds that read the whole head
 private:
@@ -224,6 +261,12 @@ private:
     const float* graph_taps_ = nullptr;
     int64_t have_ctx_ = 0;
     cudaEvent_t ev_a_ = nullptr, ev_b_ = nullptr;
+#if __has_include("strata/core/geometry_selected.hpp")
+    cudaEvent_t ctx_ev_ = nullptr;   // [claude 12-19] context_async's completion
+    bool ctx_pending_ = false;
+    mutable std::vector<Dflash2Drafter*> clones_;   // [claude 12-19] the slot drafters cloned from this one (their passes share its scratch)
+    const Dflash2Drafter* parent_ = nullptr;
+#endif
     bool timing_ = false;
 #if __has_include("strata/core/geometry_selected.hpp")
     // [claude] q4tp2: the draft head split (set_head_peer)
@@ -261,12 +304,17 @@ private:
     // [claude 12-15] the batched round (draft_many, STRATA_DF2_BATCH): every wide slot's block rows through each GEMM once
     struct Batch;
     static Batch* batch_of(int device, bool create);
+#if __has_include("strata/core/geometry_selected.hpp")
+    static bool batch_alloc(Batch* bt, std::string& err);   ///< [claude 12-19] its buffers + capture stream, at startup
+#endif
     cudaGraphExec_t ctx_exec_[kRows + 1] = {};   ///< the round's context part alone (meta copy + record_context), per n_new
     bool capture_ctx(int n, std::string& err);
     bool full_head_tail(cudaStream_t cs, std::string& err, bool do_head);
     static bool record_block_batched(Batch& b, int G, cudaStream_t cs, std::string& err);
     float* xdp2_ = nullptr;
     uint32_t* fcnt_ = nullptr;              ///< the fused launches' unit counters: [0, 256) the block's, [256, 512) the context's
+    const Dflash2Drafter* hparent_ = nullptr;   ///< [claude 12-17] a clone's parent (its head split: the batched head's other half)
+    static bool batch_head_split(Batch& b, Dflash2Drafter* const* ds, int n, const Dflash2Drafter* w0, int gmax, cudaStream_t cs, std::string& err);
 #endif
 };
 

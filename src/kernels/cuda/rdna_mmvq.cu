@@ -23,14 +23,25 @@ constexpr int QK = 256, BB = 210;   // Q6_K: ql[128] qh[64] scales[16] d(2)
 __device__ __forceinline__ float wsum32(float v) {
 #define STRATA_DPP6(v, c) __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), c, 0xf, 0xf, false))
     v += STRATA_DPP6(v, 0x161); v += STRATA_DPP6(v, 0x162); v += STRATA_DPP6(v, 0x164); v += STRATA_DPP6(v, 0x168);
-    v += __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210, 0xfedcba98, false, false));
+    int x16 = __builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210, 0xfedcba98, false, false);
+#if !defined(__clang_major__) || __clang_major__ != 22   // [claude 12-20] #45: clang 22 (our SDK) verified unaffected; the pin costs TP decode 0.7 %
+    asm volatile("" : "+v"(x16));   // [claude 12-20] #45: pinned - clang 20 (ROCm 7.1.1) sank v_permlanex16 into a later lane-0 branch (wrong sums)
+#endif
+    v += __int_as_float(x16);
     return v;
 }
 __device__ __forceinline__ uint32_t ld32u(const uint8_t* p) {   // gfx11: unaligned dword loads are fine
     return *reinterpret_cast<const uint32_t*>(p);
 }
 
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude 12-21] NC 8: unroll 1 - with 2 the compiler drops the unroll at 8 columns (49 VGPRs vs 91 at 7) and the kernel runs
+// latency-bound, 2.5x the 4-column time on a 248320-row head (1975 -> 813 us; 8192 rows 112 -> 55 us; eh/rk.cu, rkb).  The
+// per-column sum order is unchanged (bitwise: 0 differ vs 4 + 4).  5-7 columns stay at 2 (1 is 0-5 % slower there)
+template <int NC, int UNR = (NC == 8 ? 1 : NC <= 2 ? 5 : NC <= 4 ? 3 : 2)>
+#else
 template <int NC, int UNR = (NC <= 2 ? 5 : NC <= 4 ? 3 : 2)>
+#endif
 __global__ void __launch_bounds__(256) rdna_q6k_kernel(const uint8_t* __restrict__ w, const Q81* __restrict__ x,
                                                        float* __restrict__ y, int n_in, int n_out, const uint8_t* __restrict__ w2, float* __restrict__ y2, int n_out2) {
     const int lane = threadIdx.x & 31;
@@ -102,7 +113,12 @@ template <> struct KFmt<13> { static constexpr int B = 176; };
 template <> struct KFmt<23> { static constexpr int B = 136; };
 template <> struct KFmt<21> { static constexpr int B = 110; };   // IQ3_S: d, qs[64], qh[8], signs[32], scales[4]
 
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude 12-21] NC 8: unroll 1, as rdna_q6k_kernel (IQ4_XS 248320 rows 1521 -> 857 us, bitwise the same)
+template <int FMT, int NC, int UNR = (FMT == 21 ? 2 : NC == 8 ? 1 : (NC <= 2 ? 5 : NC <= 4 ? 3 : 2))>
+#else
 template <int FMT, int NC, int UNR = (FMT == 21 ? 2 : (NC <= 2 ? 5 : NC <= 4 ? 3 : 2))>
+#endif
 __global__ void __launch_bounds__(256) rdna_kq_kernel(const uint8_t* __restrict__ w, const Q81* __restrict__ x,
                                                       float* __restrict__ y, int n_in, int n_out, const uint8_t* __restrict__ w2, float* __restrict__ y2, int n_out2) {
     constexpr int BB_ = KFmt<FMT>::B;
@@ -213,6 +229,23 @@ bool rdna_kq_mmvq(int type, const void* w, const void* xq, float* y, int n_in, i
 }
 bool rdna_kq_mmvq2(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream,
                    const void* w2v, float* y2, int n_out2) {
+#if __has_include("strata/core/geometry_selected.hpp")
+    constexpr bool kExactCols = true;   // [claude 12-19] Q4_K/Q5_K: THIS kernel at every column count (1-3 took the wave kernel: solo != batched)
+#else
+    constexpr bool kExactCols = false;
+#endif
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude 12-19] exact batching: more than 8 columns as chunks of <= 8 of this same kernel (each column's sum order is
+    // the same at any NC); a 9+ column window used to fall to another kernel and drift from solo (Qwen4 IQ quants, C9+)
+    if (ncols > 8 && ncols <= 64 && n_in % QK == 0) {
+        const size_t xs8 = (size_t) (n_in / 32);
+        for (int c0 = 0; c0 < ncols; c0 += 8) {
+            const int nc = ncols - c0 < 8 ? ncols - c0 : 8;
+            if (!rdna_kq_mmvq2(type, w, static_cast<const Q81*>(xq) + (size_t) c0 * xs8, y + (size_t) c0 * n_out, n_in, n_out, nc, stream, w2v, y2 != nullptr ? y2 + (size_t) c0 * n_out2 : nullptr, n_out2)) return false;
+        }
+        return true;
+    }
+#endif
     if (n_in % QK != 0 || ncols < 1 || ncols > 8) return false;
     if (w2v != nullptr && n_out % 8 != 0) return false;
     const auto* w2 = static_cast<const uint8_t*>(w2v);
@@ -221,9 +254,9 @@ bool rdna_kq_mmvq2(int type, const void* w, const void* xq, float* y, int n_in, 
     cudaStream_t s = (cudaStream_t) stream;
     switch (type) {
         // Q4_K / Q5_K: measured slower than the native wave kernels on gfx1100 - not taken (kept for the bench)
-        case 12: if (ncols < 4 && std::getenv("STRATA_RDNA_KQ_ALL") == nullptr) return false;   // faster than the wave kernel from 4 columns
+        case 12: if (!kExactCols && ncols < 4 && std::getenv("STRATA_RDNA_KQ_ALL") == nullptr) return false;   // faster than the wave kernel from 4 columns
             kq_launch<12>(wb, x, y, n_in, n_out, ncols, s, w2, y2, n_out2); return true;
-        case 13: if (ncols < 4 && std::getenv("STRATA_RDNA_KQ_ALL") == nullptr) return false;
+        case 13: if (!kExactCols && ncols < 4 && std::getenv("STRATA_RDNA_KQ_ALL") == nullptr) return false;
             kq_launch<13>(wb, x, y, n_in, n_out, ncols, s, w2, y2, n_out2); return true;
         case 23: kq_launch<23>(wb, x, y, n_in, n_out, ncols, s, w2, y2, n_out2); return true;
         case 21: kq_launch<21>(wb, x, y, n_in, n_out, ncols, s, w2, y2, n_out2); return true;
@@ -243,6 +276,18 @@ bool rdna_q6k_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out,
 }
 bool rdna_q6k_mmvq2(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream,
                     const void* w2v, float* y2, int n_out2) {
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude 12-19] exact batching: more than 8 columns as chunks of <= 8 of this same kernel (each column's sum order is
+    // the same at any NC); a 9+ column window used to fall to another kernel and drift from solo (Qwen4 IQ quants, C9+)
+    if (ncols > 8 && ncols <= 64 && n_in % QK == 0) {
+        const size_t xs8 = (size_t) (n_in / 32);
+        for (int c0 = 0; c0 < ncols; c0 += 8) {
+            const int nc = ncols - c0 < 8 ? ncols - c0 : 8;
+            if (!rdna_q6k_mmvq2(w, static_cast<const Q81*>(xq) + (size_t) c0 * xs8, y + (size_t) c0 * n_out, n_in, n_out, nc, stream, w2v, y2 != nullptr ? y2 + (size_t) c0 * n_out2 : nullptr, n_out2)) return false;
+        }
+        return true;
+    }
+#endif
     if (n_in % QK != 0 || ncols < 1 || ncols > 8) return false;
     if (w2v != nullptr && n_out % 8 != 0) return false;   // the second matrix starts on a block boundary
     const auto* wb = static_cast<const uint8_t*>(w);

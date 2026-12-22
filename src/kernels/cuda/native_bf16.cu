@@ -12,7 +12,7 @@
 
 #if __has_include("strata/core/geometry_selected.hpp")
 #define STRATA_W16 1   // [claude 12-15] W16: 9..16-row windows take one 16-column launch (each column bitwise its narrow result)
-#define STRATA_MMVF_WIDE_PRE(N, ...) if (n_tok > 8) { launch_pdl(bf16_f32_mmvf_multi_kernel<N, 16, false>, __VA_ARGS__); break; }
+#define STRATA_MMVF_WIDE_PRE(N, ...) if (n_tok > 8) { mmvf_wide_launch<N>(n_tok, __VA_ARGS__); break; }
 // [claude 12-15] exact 7/8 (each row's arithmetic is the generic loop's: bitwise); harness route_rows: 7.6 -> ~4 us a layer
 #define STRATA_MMVF_X78(N, ...) case 7: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 7, true>, __VA_ARGS__); break; \
                                 case 8: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 8, true>, __VA_ARGS__); break;
@@ -150,6 +150,195 @@ __global__ void bf16_f32_mmvf_multi_kernel(const float* x_, int64_t ldx, const u
         for (int k = 0; k < NT; ++k)
             if (EXACT_T || k < n_tok) y[(size_t) k * ldy + orow] = acc[k];
 }
+
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude 12-19] 9..16 rows at block 256 (the router GEMV): an exact-count launch (EXACT_T: no per-row guards), each row's
+// arithmetic the generic loop's - bitwise; the C9 profile had <256, 16, false> at 9 rows +70% over <256, 8, true> at 8
+template <int N, class... A>
+inline void mmvf_wide_launch(int n_tok, dim3 g, dim3 b, size_t sm, cudaStream_t st, A&&... a) {
+    static const bool exact = [] { const char* v = std::getenv("STRATA_MMVF_X16"); return !(v && v[0] == '0'); }();
+    if constexpr (N == 256) {
+        if (exact) switch (n_tok) {
+            case 9: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 9, true>, g, b, sm, st, a...); return;
+            case 10: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 10, true>, g, b, sm, st, a...); return;
+            case 11: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 11, true>, g, b, sm, st, a...); return;
+            case 12: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 12, true>, g, b, sm, st, a...); return;
+            case 13: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 13, true>, g, b, sm, st, a...); return;
+            case 14: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 14, true>, g, b, sm, st, a...); return;
+            case 15: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 15, true>, g, b, sm, st, a...); return;
+            case 16: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 16, true>, g, b, sm, st, a...); return;
+            default: break;
+        }
+    }
+    launch_pdl(bf16_f32_mmvf_multi_kernel<N, 16, false>, g, b, sm, st, a...);
+}
+// [claude 12-16] the multi kernel reading a TP slice in place through a map (WeightRef::map_*, element units; BfMap in
+// pairs): logical row r is full row r + radd[k] (k: the last range with rlo[k] <= r), logical pair p is full pair
+// p + (p >> cws) * cgapp + caddp (range widths a power of two; one range: p + caddp).  Thread t walks the logical pairs t, t + BLOCK_SIZE, ... with the multi
+// kernel's two ordered FMAs, warp then block sums - each output bitwise the multi kernel on a dense copy of the slice
+// (the copy holds the same bf16 values in logical order).  Aux rows (blocks from n_main on): the second matrix, its own map.
+struct BfMap { int pitchp = 0, nr = 0, cws = -1, cgapp = 0, caddp = 0; int rlo[8] = {}, radd[8] = {}; };   // cws: log2 of the range width in pairs (-1: one range)
+template <int BLOCK_SIZE, int NT, bool EXACT_T>
+__global__ void bf16_f32_mmvf_mapped_kernel(const float* x_, int64_t ldx, const uint16_t* __restrict__ w, BfMap m,
+                                            float* y_, int64_t ldy, int n_in, int n_tok,
+                                            const uint16_t* __restrict__ w_aux, BfMap ma, float* y_aux, int64_t ldy_aux,
+                                            int n_main) { STRATA_KACQ();
+    const bool aux = (int) blockIdx.x >= n_main;
+    const int orow = aux ? (int) blockIdx.x - n_main : (int) blockIdx.x;
+    // the map's scalars in registers once (a dynamically chosen struct would live in scratch and be re-read every pair)
+    const int pitchp = aux ? ma.pitchp : m.pitchp, nr = aux ? ma.nr : m.nr, cws = aux ? ma.cws : m.cws;
+    const int cgapp = aux ? ma.cgapp : m.cgapp, caddp = aux ? ma.caddp : m.caddp;
+    int radd = aux ? ma.radd[0] : m.radd[0];   // the last range starting at or before this row (rlo[0] = 0)
+#pragma unroll
+    for (int k = 1; k < 8; ++k) {
+        const int lo = aux ? ma.rlo[k] : m.rlo[k], ad = aux ? ma.radd[k] : m.radd[k];
+        if (k < nr && orow >= lo) radd = ad;
+    }
+    const float* STRATA_PDL_RESTRICT x = x_;
+    float* STRATA_PDL_RESTRICT y = aux ? y_aux : y_;
+    if (aux) ldy = ldy_aux;
+    const int t = threadIdx.x;
+    const int prow = orow + radd;
+    const uint32_t* weights2 = reinterpret_cast<const uint32_t*>((aux ? w_aux : w) + (size_t) prow * (size_t) pitchp * 2);
+    const bool colmap = cws >= 0;
+    auto phys = [=](int pair) { return colmap ? pair + (pair >> cws) * cgapp + caddp : pair + caddp; };   // a shift, no division
+    __shared__ float partials[NT][32];
+    if (t < 32) {
+#pragma unroll
+        for (int k = 0; k < NT; ++k) partials[k][t] = 0.0f;
+    }
+    __syncthreads();
+    float acc[NT];
+#pragma unroll
+    for (int k = 0; k < NT; ++k) acc[k] = 0.0f;
+    constexpr int PRE = kPdlPrefetch ? 8 : 0;
+    uint32_t wpre[PRE > 0 ? PRE : 1];
+#pragma unroll
+    for (int q = 0; q < PRE; ++q) {
+        const int pair = t + q * BLOCK_SIZE;
+        wpre[q] = pair < n_in / 2 ? __ldg(weights2 + phys(pair)) : 0u;
+    }
+    pdl_wait();
+    int q = 0;
+    for (int pair = t; pair < n_in / 2; pair += BLOCK_SIZE, ++q) {
+        const uint32_t weight = q < PRE ? wpre[q] : __ldg(weights2 + phys(pair));
+        const float w0 = f32_from_bf16((uint16_t) weight), w1 = f32_from_bf16((uint16_t) (weight >> 16));
+#pragma unroll
+        for (int k = 0; k < NT; ++k) {
+            if (EXACT_T || k < n_tok) {
+                const float2 input = __ldg(reinterpret_cast<const float2*>(x + (size_t) k * ldx) + pair);
+                acc[k] = __fmaf_rn(w0, input.x, acc[k]);
+                acc[k] = __fmaf_rn(w1, input.y, acc[k]);
+            }
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < NT; ++k)
+        if (EXACT_T || k < n_tok) acc[k] = mmvf_warp_sum(acc[k]);
+    if constexpr (BLOCK_SIZE > 32) {
+        if ((t & 31) == 0)
+#pragma unroll
+            for (int k = 0; k < NT; ++k)
+                if (EXACT_T || k < n_tok) partials[k][t / 32] = acc[k];
+        __syncthreads();
+        if (t < 32)
+#pragma unroll
+            for (int k = 0; k < NT; ++k)
+                if (EXACT_T || k < n_tok) acc[k] = mmvf_warp_sum(partials[k][t]);
+    }
+    if (t == 0)
+#pragma unroll
+        for (int k = 0; k < NT; ++k)
+            if (EXACT_T || k < n_tok) y[(size_t) k * ldy + orow] = acc[k];
+}
+// [claude 12-18] the mapped kernel with RPB output rows per block: the activations are read once per pair for all RPB rows
+// (one block per row read all NT activation rows again for every output: L2-bound, ~360 GB/s on the Q8 TP slices at 8 rows).
+// Per output: the same logical pair walk t, t + BLOCK_SIZE, ..., the same two ordered FMAs, warp then block sums -> bitwise
+// the mapped kernel (harness bfmap: IDENTICAL on qkv/gate/out-proj/hc-up slices; qkv 45 -> 28 us, gate/out 23 -> 17 us).
+// Blocks [0, nb) the main matrix, [nb, nb + nb_aux) the aux matrix (its own map). STRATA_BF16_MAP_ROWS=0: one row a block.
+template <int BLOCK_SIZE, int NT, int RPB>
+__global__ void bf16_f32_mmvf_mapped_rows_kernel(const float* x, int64_t ldx, const uint16_t* __restrict__ w, BfMap m,
+                                                 float* y_, int64_t ldy, int n_in, int n_out,
+                                                 const uint16_t* __restrict__ w_aux, BfMap ma, float* y_aux, int64_t ldy_aux,
+                                                 int n_out_aux, int nb) { STRATA_KACQ();
+    const bool aux = (int) blockIdx.x >= nb;
+    const int o0 = (aux ? (int) blockIdx.x - nb : (int) blockIdx.x) * RPB;
+    const int no = aux ? n_out_aux : n_out;
+    const int pitchp = aux ? ma.pitchp : m.pitchp, nr = aux ? ma.nr : m.nr, cws = aux ? ma.cws : m.cws;
+    const int cgapp = aux ? ma.cgapp : m.cgapp, caddp = aux ? ma.caddp : m.caddp;
+    const uint16_t* wb = aux ? w_aux : w;
+    float* y = aux ? y_aux : y_;
+    if (aux) ldy = ldy_aux;
+    const uint32_t* wr[RPB];
+#pragma unroll
+    for (int r = 0; r < RPB; ++r) {
+        const int orow = o0 + r < no ? o0 + r : no - 1;   // past the end: a valid row, its result not stored
+        int radd = aux ? ma.radd[0] : m.radd[0];
+#pragma unroll
+        for (int k = 1; k < 8; ++k) {
+            const int lo = aux ? ma.rlo[k] : m.rlo[k], ad = aux ? ma.radd[k] : m.radd[k];
+            if (k < nr && orow >= lo) radd = ad;
+        }
+        wr[r] = reinterpret_cast<const uint32_t*>(wb + (size_t) (orow + radd) * (size_t) pitchp * 2);
+    }
+    const bool colmap = cws >= 0;
+    __shared__ float partials[RPB][NT][32];
+    if (threadIdx.x < 32)
+#pragma unroll
+        for (int r = 0; r < RPB; ++r)
+#pragma unroll
+            for (int k = 0; k < NT; ++k) partials[r][k][threadIdx.x] = 0.0f;
+    __syncthreads();
+    const int t = threadIdx.x;
+    float acc[RPB][NT];
+#pragma unroll
+    for (int r = 0; r < RPB; ++r)
+#pragma unroll
+        for (int k = 0; k < NT; ++k) acc[r][k] = 0.0f;
+    pdl_wait();
+    for (int pair = t; pair < n_in / 2; pair += BLOCK_SIZE) {
+        const int pp = colmap ? pair + (pair >> cws) * cgapp + caddp : pair + caddp;
+        uint32_t wv[RPB];
+#pragma unroll
+        for (int r = 0; r < RPB; ++r) wv[r] = __ldg(wr[r] + pp);
+        float2 in[NT];
+#pragma unroll
+        for (int k = 0; k < NT; ++k) in[k] = __ldg(reinterpret_cast<const float2*>(x + (size_t) k * ldx) + pair);
+#pragma unroll
+        for (int r = 0; r < RPB; ++r) {
+            const float w0 = f32_from_bf16((uint16_t) wv[r]), w1 = f32_from_bf16((uint16_t) (wv[r] >> 16));
+#pragma unroll
+            for (int k = 0; k < NT; ++k) {
+                acc[r][k] = __fmaf_rn(w0, in[k].x, acc[r][k]);
+                acc[r][k] = __fmaf_rn(w1, in[k].y, acc[r][k]);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < RPB; ++r)
+#pragma unroll
+        for (int k = 0; k < NT; ++k) acc[r][k] = mmvf_warp_sum(acc[r][k]);
+    if constexpr (BLOCK_SIZE > 32) {
+        if ((t & 31) == 0)
+#pragma unroll
+            for (int r = 0; r < RPB; ++r)
+#pragma unroll
+                for (int k = 0; k < NT; ++k) partials[r][k][t / 32] = acc[r][k];
+        __syncthreads();
+        if (t < 32)
+#pragma unroll
+            for (int r = 0; r < RPB; ++r)
+#pragma unroll
+                for (int k = 0; k < NT; ++k) acc[r][k] = mmvf_warp_sum(partials[r][k][t]);
+    }
+    if (t == 0)
+#pragma unroll
+        for (int r = 0; r < RPB; ++r)
+            if (o0 + r < no)
+#pragma unroll
+                for (int k = 0; k < NT; ++k) y[(size_t) k * ldy + o0 + r] = acc[r][k];
+}
+#endif
 
 // S25 (STRATA_MMVF_ROWS=1): RPB output rows per block. Each block read its row's weights once but all T activation
 // rows again (n_out blocks x T x n_in floats through L2 - the part that grew with T); here a block reads the
@@ -346,6 +535,14 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
 void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                                int64_t n_in, int64_t n_out, int n_tok, void* stream) {
     if (n_tok == 1 && ldy >= n_out) { bf16_gemv_fp32_mmvf(x, w, y, n_in, n_out, stream); return; }
+#if STRATA_W16
+    if (n_tok > 16) {   // [claude 12-15] W32: 17..32 rows in 16-row launches (each row as before)
+        for (int c0 = 0; c0 < n_tok; c0 += 16)
+            bf16_gemv_fp32_mmvf_multi(x + (size_t) c0 * (size_t) ldx, ldx, w, y + (size_t) c0 * (size_t) ldy, ldy, n_in, n_out,
+                                      n_tok - c0 < 16 ? n_tok - c0 : 16, stream);
+        return;
+    }
+#endif
     if (n_tok < 1 || n_tok > (STRATA_W16 ? 16 : 8) || n_in <= 0 || (n_in & 1) != 0 || n_out <= 0 || (ldx & 1) != 0 || x == nullptr ||
         w == nullptr || y == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
         throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi: 1..8 rows, even n_in/ldx, aligned pointers");
@@ -420,12 +617,34 @@ void bf16_gemv_fp32_mmvf(const float* x, const uint16_t* w, float* y,
 
 
 
+#if __has_include("strata/core/geometry_selected.hpp")
+bool q8xl_bf16_mmvf_mapped(const float* x, int64_t ldx, const uint16_t* w, const int* map, float* y, int64_t ldy, int64_t n_out,
+                           const uint16_t* w2, const int* map2, float* y2, int64_t ldy2, int64_t n_out2, int64_t n_in, int n_tok,
+                           void* stream);
+#endif
 void bf16_gemv_fp32_mmvf_cols(const float* x, const uint16_t* w, float* y, int64_t n_in, int64_t n_out, int ncols,
                               void* stream) {
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude 12-18] STRATA_BF16_ROWS_ALL=1: an unmapped matrix through the mapped 4-rows kernel on the identity map (pitch n_in,
+    // one row range): each output bitwise its mmvf launch (the rows kernel = the one-row mapped kernel = mmvf_multi's order),
+    // the activations read once a block for 4 rows instead of once an output.
+    static const bool rows_all = [] { const char* v = std::getenv("STRATA_BF16_ROWS_ALL"); return v != nullptr && v[0] == '1'; }();
+    if (rows_all && n_out >= 1024) {
+        int a[21] = {0};
+        a[0] = (int) n_in; a[1] = 1;
+        if (q8xl_bf16_mmvf_mapped(x, n_in, w, a, y, n_out, n_out, nullptr, nullptr, nullptr, 0, 0, n_in, ncols, stream)) return;
+    }
+#endif
     // columns contiguous: the existing multi-row kernel (weight read once, each output bitwise its one-row call),
     // up to 8 rows per launch
+#if STRATA_W16
+    constexpr int kCols = 16;   // [claude 12-16] W16 builds: 9..16 columns in one launch (router weight read once; each column bitwise)
+    for (int c0 = 0; c0 < ncols; c0 += kCols) {
+        const int nc = ncols - c0 < kCols ? ncols - c0 : kCols;
+#else
     for (int c0 = 0; c0 < ncols; c0 += 8) {
         const int nc = ncols - c0 < 8 ? ncols - c0 : 8;
+#endif
         if (nc == 1) bf16_gemv_fp32_mmvf(x + (size_t) c0 * n_in, w, y + (size_t) c0 * n_out, n_in, n_out, stream);
         else bf16_gemv_fp32_mmvf_multi(x + (size_t) c0 * n_in, n_in, w, y + (size_t) c0 * n_out, n_out, n_in, n_out, nc,
                                        stream);
@@ -466,6 +685,83 @@ bool q4_bf16_mmvf_pair(const float* x, int64_t ldx, const uint16_t* w, float* y,
 #undef STRATA_MMVF_M
     const cudaError_t result = cudaGetLastError();
     if (result != cudaSuccess) throw std::runtime_error(std::string("q4_bf16_mmvf_pair launch: ") + cudaGetErrorString(result));
+    return true;
+}
+
+// [claude 12-16] map: {pitch, nr, cw, cgap, cadd, rlo[8], radd[8]} in elements (WeightRef::map_* order)
+bool q8xl_bf16_mmvf_mapped(const float* x, int64_t ldx, const uint16_t* w, const int* map, float* y, int64_t ldy, int64_t n_out,
+                           const uint16_t* w2, const int* map2, float* y2, int64_t ldy2, int64_t n_out2, int64_t n_in, int n_tok,
+                           void* stream) {
+    auto to_pairs = [](const int* a, BfMap& b) {
+        if (a == nullptr) return false;
+        if ((a[0] | a[2] | a[3] | a[4]) & 1) return false;   // a pair never straddles a range edge
+        if (a[1] < 1 || a[1] > 8) return false;
+        b.pitchp = a[0] / 2; b.nr = a[1]; b.cgapp = a[3] / 2; b.caddp = a[4] / 2;
+        const int cwp = a[2] / 2;
+        if (cwp > 0) {
+            if ((cwp & (cwp - 1)) != 0) return false;   // power-of-two widths only (tp.cpp maps no others)
+            b.cws = 0;
+            while ((1 << b.cws) < cwp) ++b.cws;
+        }
+        for (int k = 0; k < 8; ++k) { b.rlo[k] = a[5 + k]; b.radd[k] = a[13 + k]; }
+        return b.rlo[0] == 0;
+    };
+    BfMap m, m2;
+    if (!to_pairs(map, m) || (w2 != nullptr && !to_pairs(map2, m2))) return false;
+    if (n_tok < 1 || n_in <= 0 || (n_in & 1) != 0 || n_out <= 0 || (ldx & 1) != 0 || !x || !w || !y || !stream ||
+        (reinterpret_cast<uintptr_t>(x) & 7u) != 0 || (reinterpret_cast<uintptr_t>(w) & 3u) != 0 ||
+        (w2 != nullptr && ((reinterpret_cast<uintptr_t>(w2) & 3u) != 0 || !y2 || n_out2 <= 0)) || n_in > std::numeric_limits<int>::max())
+        return false;
+    const cudaStream_t st = (cudaStream_t) stream;
+    const int64_t n_aux = w2 != nullptr ? n_out2 : 0;
+    static const bool map_rows = [] { const char* v = std::getenv("STRATA_BF16_MAP_ROWS"); return v == nullptr || v[0] != '0'; }();
+    if (map_rows) {   // [claude 12-18] RPB = 4 output rows a block (bitwise the one-row kernel; see the kernel)
+        constexpr int RPB = 4;
+        const int nb = (int) ((n_out + RPB - 1) / RPB), nb2 = (int) ((n_aux + RPB - 1) / RPB);
+        for (int c0 = 0; c0 < n_tok; c0 += 8) {
+            const int nc = n_tok - c0 < 8 ? n_tok - c0 : 8;
+            const float* xc = x + (size_t) c0 * (size_t) ldx;
+            float* yc = y + (size_t) c0 * (size_t) ldy;
+            float* y2c = w2 != nullptr ? y2 + (size_t) c0 * (size_t) ldy2 : nullptr;
+#define STRATA_MAPR(N, T) case T: launch_pdl(bf16_f32_mmvf_mapped_rows_kernel<N, T, RPB>, dim3((unsigned) (nb + nb2)), dim3(N), 0, st, \
+                                             xc, ldx, w, m, yc, ldy, (int) n_in, (int) n_out, w2, m2, y2c, ldy2, (int) n_aux, nb); break
+#define STRATA_MAPR_N(N) case N: switch (nc) { STRATA_MAPR(N, 1); STRATA_MAPR(N, 2); STRATA_MAPR(N, 3); STRATA_MAPR(N, 4); \
+                                               STRATA_MAPR(N, 5); STRATA_MAPR(N, 6); STRATA_MAPR(N, 7); default: STRATA_MAPR(N, 8); } break
+            switch (mmvf_block_size(n_in)) {
+                STRATA_MAPR_N(32); STRATA_MAPR_N(64); STRATA_MAPR_N(96); STRATA_MAPR_N(128);
+                STRATA_MAPR_N(160); STRATA_MAPR_N(192); STRATA_MAPR_N(224); STRATA_MAPR_N(256);
+            }
+#undef STRATA_MAPR_N
+#undef STRATA_MAPR
+        }
+        const cudaError_t result = cudaGetLastError();
+        if (result != cudaSuccess) throw std::runtime_error(std::string("q8xl_bf16_mmvf_mapped rows launch: ") + cudaGetErrorString(result));
+        return true;
+    }
+    for (int c0 = 0; c0 < n_tok; c0 += 8) {
+        const int nc = n_tok - c0 < 8 ? n_tok - c0 : 8;
+        const float* xc = x + (size_t) c0 * (size_t) ldx;
+        float* yc = y + (size_t) c0 * (size_t) ldy;
+        float* y2c = w2 != nullptr ? y2 + (size_t) c0 * (size_t) ldy2 : nullptr;
+#define STRATA_MMVF_MAPPED(N) case N: \
+        switch (nc) { \
+            case 1: launch_pdl(bf16_f32_mmvf_mapped_kernel<N, 1, true>, dim3((unsigned) (n_out + n_aux)), dim3(N), 0, st, xc, ldx, w, m, yc, ldy, (int) n_in, nc, w2, m2, y2c, ldy2, (int) n_out); break; \
+            case 2: launch_pdl(bf16_f32_mmvf_mapped_kernel<N, 2, true>, dim3((unsigned) (n_out + n_aux)), dim3(N), 0, st, xc, ldx, w, m, yc, ldy, (int) n_in, nc, w2, m2, y2c, ldy2, (int) n_out); break; \
+            case 3: launch_pdl(bf16_f32_mmvf_mapped_kernel<N, 3, true>, dim3((unsigned) (n_out + n_aux)), dim3(N), 0, st, xc, ldx, w, m, yc, ldy, (int) n_in, nc, w2, m2, y2c, ldy2, (int) n_out); break; \
+            case 4: launch_pdl(bf16_f32_mmvf_mapped_kernel<N, 4, true>, dim3((unsigned) (n_out + n_aux)), dim3(N), 0, st, xc, ldx, w, m, yc, ldy, (int) n_in, nc, w2, m2, y2c, ldy2, (int) n_out); break; \
+            case 5: launch_pdl(bf16_f32_mmvf_mapped_kernel<N, 5, true>, dim3((unsigned) (n_out + n_aux)), dim3(N), 0, st, xc, ldx, w, m, yc, ldy, (int) n_in, nc, w2, m2, y2c, ldy2, (int) n_out); break; \
+            case 6: launch_pdl(bf16_f32_mmvf_mapped_kernel<N, 6, true>, dim3((unsigned) (n_out + n_aux)), dim3(N), 0, st, xc, ldx, w, m, yc, ldy, (int) n_in, nc, w2, m2, y2c, ldy2, (int) n_out); break; \
+            case 7: launch_pdl(bf16_f32_mmvf_mapped_kernel<N, 7, true>, dim3((unsigned) (n_out + n_aux)), dim3(N), 0, st, xc, ldx, w, m, yc, ldy, (int) n_in, nc, w2, m2, y2c, ldy2, (int) n_out); break; \
+            default: launch_pdl(bf16_f32_mmvf_mapped_kernel<N, 8, true>, dim3((unsigned) (n_out + n_aux)), dim3(N), 0, st, xc, ldx, w, m, yc, ldy, (int) n_in, nc, w2, m2, y2c, ldy2, (int) n_out); break; \
+        } break
+        switch (mmvf_block_size(n_in)) {
+            STRATA_MMVF_MAPPED(32); STRATA_MMVF_MAPPED(64); STRATA_MMVF_MAPPED(96); STRATA_MMVF_MAPPED(128);
+            STRATA_MMVF_MAPPED(160); STRATA_MMVF_MAPPED(192); STRATA_MMVF_MAPPED(224); STRATA_MMVF_MAPPED(256);
+        }
+#undef STRATA_MMVF_MAPPED
+    }
+    const cudaError_t result = cudaGetLastError();
+    if (result != cudaSuccess) throw std::runtime_error(std::string("q8xl_bf16_mmvf_mapped launch: ") + cudaGetErrorString(result));
     return true;
 }
 #endif

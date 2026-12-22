@@ -133,6 +133,8 @@ __host__ __device__ constexpr int raw_words(int t) {
 }
 // [claude] q4pf: the formats read a 256-value super-block at a time along K (a down in one of them needs n_ff % 256 == 0)
 __host__ __device__ constexpr bool kq_sb(int t) { return t == T_Q4_K || t == T_Q5_K || t == T_Q6_K || t == T_Q3_K || t == T_Q2_K; }
+// [claude 12-19] iqd: IQ super-block formats taken as downs on the geometry builds (n_ff % 256 == 0)
+__host__ __device__ constexpr bool iq_sb_down(int t) { return t == T_IQ3_S || t == T_IQ3_XXS || t == T_IQ4_XS; }
 __host__ __device__ constexpr bool per16(int t) { return t == T_IQ2_XS || t == T_IQ2_S || t == T_Q3_K; }
 __host__ __device__ constexpr int grid_bytes(int t) {
     return t == T_IQ2_XXS ? 256 * 8 : t == T_IQ2_XS ? 512 * 8 : t == T_IQ2_S ? 1024 * 8 : t == T_IQ3_XXS ? 256 * 4
@@ -1550,8 +1552,9 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
     constexpr bool K16 = per16(WT) || WT == T_Q6_K;           // [claude] q4pf: Q6_K's scale per 16 values
     // [claude] q4pf: the formats read a super-block at a time along K (gate/up; the K-quant downs of Qwen4's packs)
     // IQ3_S Down uses the same 256-value superblock indexing as its Gate/Up.
+    // [claude 12-19] iqd: the IQ super-block downs (UD-IQ3_XXS: IQ3_S / IQ4_XS) read like their gate/up
     // [claude 12-13] q8pf: Q8_0 gate/up has 32-value blocks
-    constexpr bool SB = (GU && WT != T_Q8_0) || kq_sb(WT) || WT == T_IQ3_S ||
+    constexpr bool SB = (GU && WT != T_Q8_0) || kq_sb(WT) || iq_sb_down(WT) || WT == T_IQ3_S ||
         WT == T_IQ2_XXS || WT == T_IQ2_XS || WT == T_IQ2_S || WT == T_IQ3_XXS || WT == T_IQ1_M;
     static_assert(!SB || KD % 256 == 0, "a super-block format along K needs whole super-blocks");
     constexpr int GB = grid_bytes(WT) > 0 ? grid_bytes(WT) : 16;
@@ -2267,8 +2270,33 @@ bool q3k_pair_shape(int gu_type, int d_type) {
     return false;
 #endif
 }
+
+#if STRATA_FUSED_GEO_SEL
+// [claude 12-20] fused pair capabilities: ONE list per side.  kq_pair_shape (the whitelist the prompt path checks) and the
+// launch dispatch below both read these, so a format is added in one place - and a listed format always has its kernel
+// (a gate/up type missing from the old switch fell to its IQ4_XS default).  Adding a type: its decode in native_h11p_kernel
+// (super-block or 32-value blocks along K), then the list.  Q8_0 pairs are listed apart (Q8_0 gate/up only with a Q8_0 down,
+// STRATA_PF_Q8_PAIRS).
+template <int... Ts> struct KqTypes {
+    static constexpr bool has(int t) { return ((t == Ts) || ...); }
+    // f(std::integral_constant<int, T>) for the listed T == t; false when t is not listed
+    template <class F> static bool launch(int t, F&& f) {
+        return ((t == Ts ? (f(std::integral_constant<int, Ts>{}), true) : false) || ...);
+    }
+};
+using KqGuTypes = KqTypes<T_Q4_K, T_Q5_K, T_IQ4_XS, T_Q6_K, T_IQ3_XXS, T_IQ3_S>;
+using KqDTypes = KqTypes<T_Q5_K, T_Q6_K, T_Q4_K, T_IQ3_S, T_IQ4_XS>;
+#endif
 bool kq_pair_shape(int gu_type, int d_type) {
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) && STRATA_FUSED_GEO_SEL
+    if constexpr (!kKqDown) return false;
+    // [v8] GSQ-RCO: the IQ3_S / extra pairs and [kq] the Q3_K pairs are listed apart from upstream's KqTypes
+    if (gsq_iq3s_pair_shape(gu_type, d_type) || gsq_extra_pair_shape(gu_type, d_type)) return true;
+    if (q3k_pair_shape(gu_type, d_type)) return true;
+    static const bool q8 = [] { const char* v = std::getenv("STRATA_PF_Q8_PAIRS"); return v == nullptr || v[0] != '0'; }();
+    if (q8 && gu_type == T_Q8_0 && d_type == T_Q8_0) return true;
+    return KqGuTypes::has(gu_type) && KqDTypes::has(d_type);
+#elif defined(__HIPCC__)
     if constexpr (!kKqDown) return false;
     if (gsq_iq3s_pair_shape(gu_type, d_type) || gsq_extra_pair_shape(gu_type, d_type)) return true;
     if (q3k_pair_shape(gu_type, d_type)) return true;   // [kq] capability for the planner; the launch is the FP16 pair
@@ -2600,6 +2628,14 @@ void experts_native_f16(const Batch& b, const NativeGeom& g, int n_expert, int64
                              if constexpr (quad_fits(T)) { if (quad && (pair_mask & 1)) { native_h11p_kernel<T, true, 4><<<gq_gu, 512, 0, s>>>(b, g, tb, x, src, h, nullptr); qd_ = true; } } \
                              if (qd_) {} else if (pgu) native_h11p_kernel<T, true><<<STRATA_GP_GU(T), NW_THREADS, 0, s>>>(b, g, tb, x, src, h, nullptr); \
                              else native_h11_kernel<T, true><<<g_gu, NW_THREADS, 0, s>>>(b, g, tb, x, src, h, nullptr); } while (0)
+#if STRATA_FUSED_GEO_SEL
+    bool gu_listed = false;
+    if constexpr (kKqDown) {
+        if (g.gu_type == T_Q8_0) { STRATA_NH_GU(T_Q8_0); gu_listed = true; }
+        else gu_listed = KqGuTypes::launch(g.gu_type, [&](auto tc) { constexpr int TT = decltype(tc)::value; STRATA_NH_GU(TT); });
+    }
+    if (!gu_listed)
+#endif
     switch (g.gu_type) {
 #if STRATA_FUSED_GEO_SEL
         case T_IQ1_M:
@@ -2653,25 +2689,8 @@ void experts_native_f16(const Batch& b, const NativeGeom& g, int n_expert, int64
                 STRATA_NH_D(T_Q3_K);
                 return true;
             }
-            if (g.d_type == T_Q4_K) {
-                if (!pd || !kq_pair_shape(g.gu_type, g.d_type)) {
-                    std::fprintf(stderr, "experimental Q4_K down requires the FP16 pair kernel\n");
-                    std::exit(1);
-                }
-                if (quad && (pair_mask & 2)) {
-                    native_h11p_kernel<T_Q4_K, false, 4><<<gq_d, 512, 0, s>>>(b, g, tb, h, src, nullptr, dm);
-                } else {
-                    native_h11p_kernel<T_Q4_K, false><<<STRATA_GP_D(T_Q4_K), NW_THREADS, 0, s>>>(b, g, tb, h, src, nullptr, dm);
-                }
-                static const bool logged = [] {
-                    std::fprintf(stderr, "strata: experimental IQ4_XS/Q4_K FP16 fused down active\n");
-                    return true;
-                }();
-                (void) logged;
-                return true;
-            }
-            if (g.d_type == T_Q5_K) { STRATA_NH_D(T_Q5_K); return true; }
-            if (g.d_type == T_Q6_K) { STRATA_NH_D(T_Q6_K); return true; }
+           // [claude 12-20] the down list (KqDTypes): Q5_K / Q6_K (UD-Q4_K_M, Q6), Q4_K (UD-IQ4_XS), IQ3_S / IQ4_XS (UD-IQ3_XXS)
+            if (KqDTypes::launch(g.d_type, [&](auto tc) { constexpr int TT = decltype(tc)::value; STRATA_NH_D(TT); })) return true;
         }
         return false;
     };

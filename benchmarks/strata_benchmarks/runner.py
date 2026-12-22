@@ -38,16 +38,39 @@ def stream_chat(base, body, key='', timeout=3600):
     return dict(ttft_s=first, wall_s=time.monotonic() - t, content=''.join(content), timings=timings, usage=usage)
 
 
+def server_python(cfg):
+    """[claude 12-18] the Python that runs serve/server.py when none is given: this one if it has the server's modules (regex),
+    else the venv of the config's `cwd` (the engine's source checkout).  A system Python without `regex` made the server exit at
+    load ("server exited during load")."""
+    import importlib.util
+    if importlib.util.find_spec('regex') is not None:
+        return sys.executable
+    for base in [cfg.get('cwd'), str(Path(__file__).resolve().parents[2])]:
+        if base:
+            v = Path(base) / '.venv' / 'bin' / 'python'
+            if v.exists():
+                return str(v)
+    return sys.executable
+
+
 class Server:
     """`with Server(config_dict, port, out_dir, python=...) as base:` starts serve/server.py of this repo with the run config and stops it."""
 
     def __init__(self, cfg, port, out, python=None, src=None):
-        self.cfg, self.port, self.out, self.python = cfg, port, Path(out), python or sys.executable
+        self.cfg, self.port, self.out, self.python = cfg, port, Path(out), python or server_python(cfg)
         self.src = Path(src) if src else REPO   # the Strata source whose serve/server.py runs the model (a model family may need a newer one)
         self.proc = None
 
     def __enter__(self):
         self.cfg.setdefault('log', str(self.out / 'engine.log'))   # the engine's own log next to the results
+        # [claude 12-21] the config's "gpu" becomes the engine's --gpu, which overrides the caller's HIP/CUDA_VISIBLE_DEVICES: a
+        # one-card run started on card 1 (a GPU lock exporting HIP_VISIBLE_DEVICES=1) silently ran on card 0 next to
+        # another job.  One visible card named by the caller wins over a one-card "gpu" in the config.
+        vis = os.environ.get('HIP_VISIBLE_DEVICES') or os.environ.get('CUDA_VISIBLE_DEVICES') or ''
+        g = self.cfg.get('gpu')
+        if vis.strip().isdigit() and isinstance(g, list) and len(g) == 1 and g[0] != int(vis):
+            print(f'runner: config gpu {g} -> [{int(vis)}] (the caller made only card {int(vis)} visible)', flush=True)
+            self.cfg['gpu'] = [int(vis)]
         path = self.out / 'resolved-config.json'
         path.write_text(json.dumps(self.cfg, indent=1) + '\n')
         with (self.out / 'server.log').open('w') as log:

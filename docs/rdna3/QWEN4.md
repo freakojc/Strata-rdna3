@@ -200,6 +200,7 @@ weights leave less VRAM for the K/V and the expert cache than `Q8_0`. Numbers ar
 |---|---|
 | Two cards: the K/V stays resident through 128K (`STRATA_Q4_TP_RESIDENT`, default 139264 cells), borrowing expert-cache slots; before, UD-Q8 streamed it from RAM past 84K | 96K / 128K prefill +11 %, code decode +14 % to +21 %; `Q8_0` and UD-Q4_K_M were already resident there (unchanged) |
 | The lost-expert ring limit (`STRATA_Q8_VIRT_MAX`) applies to every tensor-parallel pair, not only all-Q8_0 packs | Q4 TP 1M the same replies and speed; Q6 TP 1M code 129 -> 238, English 102 -> 191 tok/s |
+| Two cards: the prompt path's streamed ring is 96 slots when the pair holds every expert (it kept the TP default of 384; UD-Q8 is the one pack whose TP read borrows expert slots, 732 -> 503 per card at 8K). Once a request's K/V streams from RAM (past `STRATA_Q4_STREAM_AT`) the ring goes back to 384: that stream shares the PCIe link and the deeper ring is faster there. The start-up loan region stays sized for the default ring, and a loan can no longer start below the K/V's region (the first version did at 256K: non-finite logits, fixed the same day) | prefill 8K +8.5..9.5 %, 16K +2.6..5 %, 32K..64K +1.6 %, 1M unchanged; other quants unchanged; same replies (2026-12-20) |
 
 ## UD-Q6_K_XL (2026-12-15)
 
@@ -210,9 +211,34 @@ unsloth's `UD-Q6_K_XL` (Q6_K experts, Q8_0 dense, 30 GB). KL divergence against 
 |---|---|
 | Q6_K on the gate/up side of the fused FP16 prompt pair kernels (before: Q6 prefill fell back to the pipe path) | TP prefill 4K 3.6K -> 10.0K, 16K 6.4K -> 12.7K, 64K 8.1K -> 12.3K tok/s; 1 GPU 4K 4.2K -> 5.7K, 16K 5.1K -> 6.9K |
 | One card: decode-time cache misses computed by the CPU pool (`STRATA_Q6_CPU_Q80`, default on for an all-Q6_K pack). The CPU kernel multiplies the Q6_K weights by the same Q8_0 activation rows the GPU kernel rounds to (rel. err 5.8e-6 against ggml's dequantized dot) | 1 GPU decode code 230 / 179 / 190 -> 261 / 206 / 218, English 177 / 147 / 153 -> 193 / 168 / 160 at 4K / 256K / 1M; prefill unchanged |
+| Two GPUs, prompts of ~800 - 2,000 tokens: the TP prompt read takes parts from 512 tokens, and the Q6 config sets `STRATA_TP_PREFILL_MIN=769` (2026-12-20). A 1,024-token prompt is a 1,023-token part, which the TP read declined; it fell back to the layer pipe, which on this pack streams the experts the two cards do not hold from RAM | 2 GPUs 1K prefill 1.4K -> 5.6K tok/s; replies identical, decode unchanged. Q4 / Q8 keep their paths (TP at 1K is 4% slower there) |
+| Two GPUs, prompts of 256 - 1,023 tokens (2026-12-20, e263484db): the plan sent such a part to the TP read with a chunk below 1,024 tokens, which the TP read declined - the part ran on the layer pipe, whose ~550 ms of expert copies from RAM (about 2,900 per prompt on this pack; UD-Q4_K_M: 28) set a floor under every short Q6 prompt.  A one-chunk part now keeps a 1,024-token chunk, TP parts start at 256 tokens, and the Q6 config sets `STRATA_TP_PREFILL_MIN=256` | 2 GPUs ~344 / ~658 / ~1,041-token prompts 650 / 678 / 225 -> 185 / 199 / 225 ms.  Replies of 256 - 1,023-token prompts change once (the TP read's summation order; the 1K row above said "replies identical": that gate compared sampled replies - corrected).  Q8 keeps its pipe there (TP 265 / 285 vs 200 / 241 ms) |
 
 As with `Q8_0` on one card, which expert runs on the CPU depends on the cache's history, so replies are exact but not
 bit-identical from run to run; `STRATA_Q6_CPU_Q80=0` gives the GPU-only path.
+
+## Two cards: hardware queues (2026-12-20)
+
+A tensor-parallel pair needs 7 or more HIP hardware queues a card. With HIP's default of 4 (`GPU_MAX_HW_QUEUES` unset) the
+first decode window hung; the engine now raises a TP launch below 7 to 8 before HIP starts (the shipped configs set 8).
+
+## Reproducible replies: frozen draft-policy costs (2026-12-20)
+
+The logits of a verify window depend on its size (its kernels' column paths), so which windows are verified decides the reply.
+The server's draft policy chose suffix / lookup windows from measured round times, so CPU load or a slow load state changed the
+reply of the same request (UD-Q8 two cards, 256K: three runs under load, three replies).  Its window costs are now a fixed shape -
+this card's measured round cost by window size, +11..12 % a row on one card and two, code, English and copying
+(`{1, 1.11, 1.23, 1.34, 1.48, 1.62, 1.68, 1.85}`) - and every choice follows the token stream alone: the same requests in the same
+order give the same replies under any load.  Suffix drafts stay (copying a 4K-token file: 500 vs 395 tok/s without them).
+
+| Switch | Default | Meaning |
+|---|---|---|
+| `STRATA_SPEC_FROZEN` | on | `0`: the measured costs (before 2026-12-20) |
+| `STRATA_SPEC_SHAPE` | the shape above | relative round cost of windows of 1..8 rows, comma-separated |
+| `STRATA_SPEC_COST_LOG` | off | `1`: print the measured round ms per window size after each request (data for the shape) |
+
+`benchmarks/` context-sweep: `--warmups N` sends exactly N warm-up requests.  Without it the count follows the measured speed (until
+two agree within 5 %), and the engine learns across requests, so replies of two runs compare only with a fixed count.
 
 ## Vision (2026-12-14)
 
