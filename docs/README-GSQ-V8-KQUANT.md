@@ -183,3 +183,16 @@ are the numbers above.
 | `gsq-v8/config.template.json` | reference settings |
 | `gsq-v8/launch.py` | tier table |
 | `docs/README-GSQ-V8-KQUANT.md` | this file |
+
+## 10. Update 2026-12-23: upstream 73d9031 merged (op + decode optimizations) and Agentic387-UD-Q5_K_XL
+
+- Merged `nicejunjie/Strata-rdna3` main `73d9031` (90 commits after `b69cf81`) into `Strata-rdna3-gsq`: merge `37b778c`. It brings the Q8-layout MMQ rolled dots, fused FP16 pair kernels for UD-IQ3_XXS / UD-IQ4_XS pairs, Q4_K downs on the q4f path, RDNA MMVQ 8-column unroll, MTP draft-step trims, hardware-queue fixes and the single-file PLE shape tolerance.
+- Windows build fixes: `7ca19b0` (no `hsa/amd_hsa_queue.h` on Windows -> stream probe readout guarded, portable 100 us sleep; `pool.cpp` min/max macro-safe; `q8_gpu_order.cpp` Win32 file mapping port; `generate.cpp` `_putenv_s` / `GetModuleFileNameA` / LOCALAPPDATA path; `qwen4_split_gguf.py` squeezes trailing 1s of 4-D source shapes) and `06cb56e` (`ngram.cpp` accepts a PLE table stored 4-D `[128, N, 1, 1]`).
+- Engine: `engines\gsq-v8-kq-73d9031\strata.exe` (Windows, ROCm 10.2, gfx1100, `strata 0.1.49.1`). Built with `gsq-v8\build.cmd` as in section 3, 0 errors.
+- New model **Qwen4-35B-A3B-Agentic387-UD-Q5_K_XL**: single 41.8 GB GGUF; experts Q5_K/Q6_K (supported natively by upstream, no new kernel needed). Prepared files:
+  - `trunk40.gguf` (40 layers, shapes squeezed) by `tools/qwen4_split_gguf.py`
+  - pack `F:\Strata-data\packs\pack-UD-Q5_K_XL-Agentic387` by `tools/iq_pack.py --compat-bf16`
+  - PLE table read straight from the original GGUF (`--ple-gguf`), thanks to the `06cb56e` shape fix
+  - own MTP draft layer (blk.40, Q6_K) converted to Q8_0 runtime `F:\Strata-data\mtp\qwen4-rt-agentic387` by `_tools\qwen4_mtp_rt_kq.py` (dequantize + Q8_0 for non-Q8 source; layout identical to `mtp_qwen4_rt.py`: dense.bin 1,148,401,664 B / 28 tensors, experts.bin 855,638,016 B)
+- Configs (128K and 256K tiers, V8 30-key env, `--expert-cache 0 --mmap-experts`, spec 6, MTP, no `--kv-grow`): `configs\strata-gsq-kq73-{agentic387,iq3xxs,ud-q4-k-xl}-{128k,256k}.json`; launchers `run\gsq-v8-kq-73d9031\run-GSQ-KQ73-*.bat`.
+- Smoke tests on the new engine (all three READY and answering): Agentic387 33 tokens valid Python; GSQ-RCO-IQ3_XXS 22 tokens at 310.1 tok/s decode (43-token prompt, drafts 19/20); UD-Q4_K_XL 69 tokens valid Python. Cold first-request numbers include warm-up.

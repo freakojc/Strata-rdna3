@@ -174,3 +174,16 @@ python tools/shortbench.py configs/<q3k-128k>.json 1181
 | `gsq-v8/launch.py` | 三档参数表 |
 | `docs/README-GSQ-V8-KQUANT.md` | 英文版 |
 | `docs/README-GSQ-V8-KQUANT.zh-CN.md` | 本文件 |
+
+## 10. 2026-12-23 更新：合并上游 73d9031（算子 + 解码优化）并支持 Agentic387-UD-Q5_K_XL
+
+- 将 `nicejunjie/Strata-rdna3` main `73d9031`（`b69cf81` 之后 90 个提交）合入 `Strata-rdna3-gsq`：合并提交 `37b778c`。带来 Q8-layout MMQ 回滚展开点积、UD-IQ3_XXS / UD-IQ4_XS 的 FP16 融合专家对、q4f 路径的 Q4_K down、RDNA MMVQ 8 列展开、MTP 草稿步裁剪、硬件队列修复以及单文件 PLE 形状容错。
+- Windows 编译修复：`7ca19b0`（Windows 无 `hsa/amd_hsa_queue.h`：流探测打印加平台保护、可移植 100 µs 睡眠；`pool.cpp` 避开 min/max 宏；`q8_gpu_order.cpp` Win32 文件映射移植；`generate.cpp` 用 `_putenv_s` / `GetModuleFileNameA` / LOCALAPPDATA；`qwen4_split_gguf.py` 对 4 维源张量挤掉尾部 1）与 `06cb56e`（`ngram.cpp` 接受 `[128, N, 1, 1]` 形式的 PLE 表）。
+- 新引擎：`engines\gsq-v8-kq-73d9031\strata.exe`（Windows + ROCm 10.2 + gfx1100，`strata 0.1.49.1`），用 `gsq-v8\build.cmd` 按第 3 节构建，0 error。
+- 新模型 **Qwen4-35B-A3B-Agentic387-UD-Q5_K_XL**：单个 41.8 GB GGUF，专家为 Q5_K/Q6_K（上游内核原生支持，无需新内核）。已准备：
+  - `trunk40.gguf`（40 层，形状已挤压）由 `tools/qwen4_split_gguf.py` 生成；
+  - pack `F:\Strata-data\packs\pack-UD-Q5_K_XL-Agentic387` 由 `tools/iq_pack.py --compat-bf16` 生成；
+  - PLE 表直接从原始 GGUF 读取（`--ple-gguf`），依赖 `06cb56e` 的形状修复；
+  - 自带 MTP 草稿层（blk.40，Q6_K）转成 Q8_0 运行时 `F:\Strata-data\mtp\qwen4-rt-agentic387`，工具 `_tools\qwen4_mtp_rt_kq.py`（非 Q8 源反量化后重新量化为 Q8_0，布局与 `mtp_qwen4_rt.py` 完全相同：dense.bin 1,148,401,664 B / 28 张量，experts.bin 855,638,016 B）。
+- 新配置（128K、256K 两档，V8 30 项 env、`--expert-cache 0 --mmap-experts`、spec 6、MTP、不含 `--kv-grow`）：`configs\strata-gsq-kq73-{agentic387,iq3xxs,ud-q4-k-xl}-{128k,256k}.json`；启动器 `run\gsq-v8-kq-73d9031\run-GSQ-KQ73-*.bat`。
+- 新引擎冒烟（三个模型均 READY 并正常回答）：Agentic387 33 token 有效 Python；GSQ-RCO-IQ3_XXS 22 token、短提示解码 310.1 tok/s（drafts 19/20）；UD-Q4_K_XL 69 token 有效 Python。均为首次冷启动请求，含预热时间。
