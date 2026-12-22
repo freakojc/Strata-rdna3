@@ -1423,7 +1423,9 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
                         // between two workers).  Same function, same bytes.
                         // a block split between two workers goes to the one that completes it (acq_rel: it sees the other's rows)
                         for (int qb = r0 / 32; qb * 32 < r1; ++qb) {
-                            const int cnt = std::min(r1, qb * 32 + 32) - std::max(r0, qb * 32);
+                            // [win] no std::min / std::max here: <windows.h> (no NOMINMAX in this TU) defines min / max macros
+                            const int blk_end = qb * 32 + 32;
+                            const int cnt = (r1 < blk_end ? r1 : blk_end) - (r0 > qb * 32 ? r0 : qb * 32);
                             if (__atomic_add_fetch(&sb.qrows[qb], cnt, __ATOMIC_ACQ_REL) != 32) continue;
                             for (int t = 0; t < mjobs_[e].nt; ++t) {
                                 q8g_quant_h_blocks(sb.ff[t], sb.hl[t], sb.hh[t], sb.tt[t], sb.hq[t], qb, qb + 1);

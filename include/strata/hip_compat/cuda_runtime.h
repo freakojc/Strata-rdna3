@@ -115,7 +115,13 @@ hipError_t mem_get_info(size_t* free_bytes, size_t* total_bytes);
 // stall report (strata_streams::report).  The probe comes from the kernel library (g_probe; null in binaries without it).
 #include <cstdio>
 #include <ctime>
+#if !defined(_WIN32)
 #include <hsa/amd_hsa_queue.h>
+#else
+// [win] the Windows ROCm SDK wheels ship no hsa/amd_hsa_queue.h; the AQL index readout below is POSIX-only
+#include <chrono>
+#include <thread>
+#endif
 #include <mutex>
 #include <vector>
 namespace strata_streams {
@@ -146,7 +152,13 @@ inline unsigned long long probe_one(hipStream_t s) {
             bool done = false;
             for (int i = 0; i < 2000 && !done; ++i) {
                 done = ((volatile unsigned long long*) buf)[2] == 1;
-                if (!done) { struct timespec ts{0, 100000}; nanosleep(&ts, nullptr); }
+                if (!done) {
+#if defined(_WIN32)
+                    std::this_thread::sleep_for(std::chrono::microseconds(100));
+#else
+                    struct timespec ts{0, 100000}; nanosleep(&ts, nullptr);
+#endif
+                }
             }
             if (done) { q = buf[0]; (void) hipHostFree(buf); }
             else q = 1;   // 1 = the probe did not run within 200 ms (the queue is busy or spinning); buf stays (the kernel owns it)
@@ -276,10 +288,12 @@ inline void report(std::FILE* f, const char* when) {
             for (size_t i = 0; i < g_crit.size(); ++i) if (g_crit[i] == r.s) cn = g_crit_name[i];
             std::fprintf(f, " %s:%d%s%s%s", b, r.line, cn ? " [" : "", cn ? cn : "", cn ? "]" : "");
         }
+#if !defined(_WIN32)
         if (q > 2) {   // Fable: which stream is stuck behind which - the queue's AQL write / read indexes
             const amd_queue_t* aq = (const amd_queue_t*) (uintptr_t) q;
             std::fprintf(f, " (write %llu read %llu)", (unsigned long long) aq->write_dispatch_id, (unsigned long long) aq->read_dispatch_id);
         }
+#endif
         std::fprintf(f, "\n");
     }
 }

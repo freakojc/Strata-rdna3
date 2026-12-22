@@ -133,6 +133,12 @@ def main() -> int:
                 w.add_tensor(name, part, raw_dtype=t.tensor_type)
                 written += 1
         else:
+            # [gsq] single-file Hub GGUFs may carry 4-D shapes with trailing 1s (e.g. [2048, 512, 256, 1]); the trunk and the
+            # packer expect llama.cpp's squeezed shapes ([2048, 512, 256]).  Same bytes, only the shape metadata is squeezed
+            # (trailing 1s only; a single 2-D / 3-D tensor keeps its dims).
+            # gguf-py keeps the raw data in reverse dim order (trailing logical 1s are LEADING 1s of data.shape)
+            while data.ndim > 1 and int(data.shape[0]) == 1:
+                data = data.reshape(tuple(int(x) for x in data.shape[1:]))
             w.add_tensor(t.name, data, raw_dtype=t.tensor_type)
             written += 1
         if written % 64 == 0:

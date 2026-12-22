@@ -5,10 +5,20 @@
 #include "gpu_exp2.hpp"
 
 #include <immintrin.h>
+#if defined(_WIN32)
+// [win] no POSIX mmap / open / getpid here: the exp2 table is mapped with the Win32 API (same semantics)
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <cstdio>
+#else
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #include <atomic>
 #include <cmath>
@@ -217,6 +227,10 @@ constexpr size_t kIdxN = (size_t(1) << (32 - kIdxShift)) + 1;
 struct Table {
     const uint8_t* rec = nullptr; size_t n = 0; size_t bytes = 0;
     const uint32_t* idx = nullptr; bool idx_mapped = false;
+#if defined(_WIN32)
+    // [win] the mappings' handles (the views live with the process; nothing releases the table today)
+    HANDLE rec_map = nullptr; void* rec_view = nullptr; HANDLE idx_map = nullptr; void* idx_view = nullptr;
+#endif
     bool ready = false;
 } g_tab;
 std::atomic<uint64_t> g_elems{0}, g_checks{0}, g_lookups{0}, g_cyc{0}, g_cyc_res{0}, g_nres{0};
@@ -386,6 +400,73 @@ void q8g_quant_h(const float* h, const float* hl, const float* hh, const float* 
 }
 std::string q8g_load_table(const std::string& path, bool check_format) {
     if (g_tab.ready) return "";
+#if defined(_WIN32)
+    HANDLE fh = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                            FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (fh == INVALID_HANDLE_VALUE) return "cannot open " + path;
+    LARGE_INTEGER sz{};
+    if (!GetFileSizeEx(fh, &sz) || sz.QuadPart == 0 || sz.QuadPart % 5 != 0) {
+        CloseHandle(fh);
+        return "bad size " + path;
+    }
+    HANDLE fm = CreateFileMappingA(fh, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    CloseHandle(fh);
+    if (fm == nullptr) return "CreateFileMapping failed " + path;
+    void* m = MapViewOfFile(fm, FILE_MAP_READ, 0, 0, 0);
+    if (m == nullptr) { CloseHandle(fm); return "MapViewOfFile failed " + path; }
+    g_tab.rec = (const uint8_t*) m; g_tab.n = (size_t) sz.QuadPart / 5; g_tab.bytes = (size_t) sz.QuadPart;
+    if (check_format) {   // the first start on a new table: ascending keys, deltas +-1 (a stamp skips this later)
+        for (size_t i = 0; i < g_tab.n; ++i) {
+            const int8_t d = (int8_t) g_tab.rec[5 * i + 4];
+            if ((i > 0 && rec_key(i) <= rec_key(i - 1)) || (d != 1 && d != -1)) {
+                UnmapViewOfFile(m); CloseHandle(fm); g_tab = Table{};
+                return "table malformed at record " + std::to_string(i) + " " + path;
+            }
+        }
+    }
+    // the bucket index: <path>.idx when it fits this table (rebuilt on the first check of a table), else built and written
+    const std::string ip = path + ".idx";
+    const size_t ib = kIdxN * sizeof(uint32_t);
+    if (!check_format) {
+        HANDLE fi = CreateFileA(ip.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (fi != INVALID_HANDLE_VALUE) {
+            LARGE_INTEGER si{};
+            if (GetFileSizeEx(fi, &si) && (size_t) si.QuadPart == ib) {
+                HANDLE fim = CreateFileMappingA(fi, nullptr, PAGE_READONLY, 0, 0, nullptr);
+                if (fim != nullptr) {
+                    void* mi = MapViewOfFile(fim, FILE_MAP_READ, 0, 0, 0);
+                if (mi != nullptr) {
+                    const uint32_t* x = (const uint32_t*) mi;
+                    if (x[0] == 0 && x[kIdxN - 1] == (uint32_t) g_tab.n) {
+                        g_tab.idx = x; g_tab.idx_mapped = true;
+                        g_tab.idx_map = fim; g_tab.idx_view = mi;   // alive while the table is mapped
+                    } else { UnmapViewOfFile(mi); CloseHandle(fim); }
+                } else CloseHandle(fim);
+                }
+            }
+            CloseHandle(fi);
+        }
+    }
+    if (g_tab.idx == nullptr) {
+        uint32_t* x = new uint32_t[kIdxN];
+        size_t i = 0;
+        for (size_t b = 0; b + 1 < kIdxN; ++b) {   // x[b] = the first record whose key >> shift >= b
+            while (i < g_tab.n && (rec_key(i) >> kIdxShift) < b) ++i;
+            x[b] = (uint32_t) i;
+        }
+        x[kIdxN - 1] = (uint32_t) g_tab.n;
+        g_tab.idx = x;
+        const std::string tmp = ip + ".tmp" + std::to_string((unsigned long) GetCurrentProcessId());
+        FILE* fo = std::fopen(tmp.c_str(), "wb");
+        bool ok = fo != nullptr && std::fwrite(x, 1, ib, fo) == ib;
+        if (fo != nullptr) ok = (std::fclose(fo) == 0) && ok;
+        if (ok) { std::remove(ip.c_str()); ok = std::rename(tmp.c_str(), ip.c_str()) == 0; }
+        if (!ok) std::remove(tmp.c_str());
+    }
+    g_tab.ready = true;
+    return "";
+#else
     const int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) return "cannot open " + path;
     struct stat st{};
@@ -437,6 +518,7 @@ std::string q8g_load_table(const std::string& path, bool check_format) {
     }
     g_tab.ready = true;
     return "";
+#endif
 }
 bool q8g_table_ready() { return g_tab.ready; }
 static bool g_active = false;

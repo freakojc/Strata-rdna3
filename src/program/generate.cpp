@@ -1,6 +1,20 @@
 #if !defined(_WIN32)
 #include <sys/resource.h>
 #endif
+#if defined(_WIN32)
+// [win] POSIX setenv / readlink: MSVC has neither.  _putenv_s is the C runtime's setenv.
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <cstdlib>
+static inline int strata_setenv(const char* name, const char* value, int overwrite) {
+    if (!overwrite && std::getenv(name) != nullptr) return 0;
+    return ::_putenv_s(name, value);
+}
+#else
+static inline int strata_setenv(const char* name, const char* value, int overwrite) { return ::setenv(name, value, overwrite); }
+#endif
 #include "ggml.h"
 #include "strata/core/logit_bias.hpp"
 // src/program/generate.cpp - P2.S6: `strata generate`.
@@ -2914,7 +2928,7 @@ int main(int argc, char** argv) {
         const char* hq = std::getenv("GPU_MAX_HW_QUEUES");
         const long long queues = hq != nullptr && *hq ? std::atoll(hq) : 4;
         if (tp && queues < 7) {
-            setenv("GPU_MAX_HW_QUEUES", "8", 1);
+            strata_setenv("GPU_MAX_HW_QUEUES", "8", 1);
             std::fprintf(stderr, "strata: GPU_MAX_HW_QUEUES %s -> 8: a tensor-parallel pair needs 7 or more hardware queues a card "
                                  "(4, HIP's default, hangs the first decode window)\n", hq != nullptr && *hq ? hq : "unset (4)");
         }
@@ -6926,7 +6940,7 @@ int main(int argc, char** argv) {
 #if __has_include("strata/core/geometry_selected.hpp")
     // [claude 12-15] --batch: the hc half-grid read is the default (STRATA_GR_HALF=0 turns it off; a value you set is kept).
     // Exact (byte-identical rows), +4-7% C2-C8; 30-min variable-width soak 0 stalls (TP C1-C8, 1 GPU C1-C4); gate46 Q4 46/46.
-    if (o.batch > 0) setenv("STRATA_GR_HALF", "1", 0);
+    if (o.batch > 0) strata_setenv("STRATA_GR_HALF", "1", 0);
 #endif
     {
         const char* v = std::getenv("STRATA_MS_SLOTS_ON_CACHE");
@@ -7686,10 +7700,17 @@ int main(int argc, char** argv) {
                 cudaGetDeviceProperties(&prop, cur);
                 std::string arch = prop.gcnArchName;
                 if (const auto c = arch.find(':'); c != std::string::npos) arch.resize(c);
+#if defined(_WIN32)
+                const char* xc = std::getenv("LOCALAPPDATA");   // [win] XDG_CACHE_HOME / HOME do not exist here
+                const char* home = std::getenv("HOME");
+                path = xc != nullptr && xc[0] != 0 ? std::string(xc) + "\\strata\\exp2-" + arch + ".bin"
+                                                    : std::string(home != nullptr ? home : ".") + "/.cache/strata/exp2-" + arch + ".bin";
+#else
                 const char* xc = std::getenv("XDG_CACHE_HOME");
                 const char* home = std::getenv("HOME");
                 path = (xc != nullptr && xc[0] != 0 ? std::string(xc) : std::string(home != nullptr ? home : ".") + "/.cache") +
                        "/strata/exp2-" + arch + ".bin";
+#endif
             }
             // a stamp next to the table records a passed validation: the table file, this engine binary and each card (arch, PCI
             // address); a start that matches maps the table and skips the checks (they run again when any of these change)
@@ -7697,8 +7718,13 @@ int main(int argc, char** argv) {
             {
                 struct stat ts{}, es{};
                 char exe[4096] = {0};
+#if defined(_WIN32)
+                // [win] no /proc/self/exe: the running image's full path
+                GetModuleFileNameA(nullptr, exe, (DWORD) (sizeof exe - 1));
+#else
                 const ssize_t el = readlink("/proc/self/exe", exe, sizeof exe - 1);
                 if (el > 0) exe[el] = 0;
+#endif
                 stat(path.c_str(), &ts);
                 stat(exe, &es);
                 stamp_key = "table " + std::to_string((long long) ts.st_size) + " " + std::to_string((long long) ts.st_mtime) + " " +
@@ -12451,7 +12477,7 @@ int main(int argc, char** argv) {
         }
         rss_probe("the prompt path set up");
 #if __has_include("strata/core/geometry_selected.hpp")
-        if (tp_ring_defer > 0) { setenv("STRATA_PREFILL_RING", std::to_string(tp_ring_defer).c_str(), 1); tp_ring_now = tp_ring_defer; }
+        if (tp_ring_defer > 0) { strata_setenv("STRATA_PREFILL_RING", std::to_string(tp_ring_defer).c_str(), 1); tp_ring_now = tp_ring_defer; }
 #endif
         // layer split across GPUs: a prompt path per stage, each handing its chunk's rows to the next.
         // THE CHUNK STEPS DOWN INSTEAD OF EXITING.  A split's stage caches are sized after the arena is registered, and
@@ -20336,7 +20362,7 @@ int main(int argc, char** argv) {
                     const bool kv_streams = tp_ss[0].qsa_states[tp_ss[0].qsa_primary()].kv_mode == 1;
                     const int r = kv_streams ? tp_ring_default : tp_ring_defer;
                     if (r != tp_ring_now) {
-                        setenv("STRATA_PREFILL_RING", std::to_string(r).c_str(), 1);
+                        strata_setenv("STRATA_PREFILL_RING", std::to_string(r).c_str(), 1);
                         tp_ring_now = r;
                         ring_moved = true;
                         std::fprintf(stderr, "strata serve: prompt ring %d slots (%s)\n", r,
