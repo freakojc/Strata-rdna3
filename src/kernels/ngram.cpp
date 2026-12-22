@@ -299,7 +299,11 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
     const MetaValue* fmt_key = impl_->file->get("strata.ple.format");
     const bool nvfp4x16 = std::strcmp(t->type_name(), "I8") == 0 && fmt_key != nullptr && fmt_key->s == "nvfp4x16";
     const uint64_t want_ne0 = nvfp4x16 ? (uint64_t) PLE_ROW_BYTES_NVFP4 : (uint64_t) PLE_HEAD_DIM;
-    if (t->shape.size() != 2 || t->shape[0] != want_ne0) {
+    // [gsq 12-23] single-file Hub GGUFs (e.g. the UD-Q5_K_XL finetunes) store the table 4-D with trailing 1s
+    // ([128, N, 1, 1]); the data is the same contiguous rows.  Squeeze the trailing 1s before the rank check.
+    size_t nd = t->shape.size();
+    while (nd > 2 && t->shape[nd - 1] == 1) --nd;
+    if (nd != 2 || t->shape[0] != want_ne0) {
         err = "per_layer_token_embd.weight has an unexpected shape";
         close();
         return false;
