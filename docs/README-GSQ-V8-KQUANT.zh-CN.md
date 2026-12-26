@@ -187,3 +187,24 @@ python tools/shortbench.py configs/<q3k-128k>.json 1181
   - 自带 MTP 草稿层（blk.40，Q6_K）转成 Q8_0 运行时 `F:\Strata-data\mtp\qwen4-rt-agentic387`，工具 `_tools\qwen4_mtp_rt_kq.py`（非 Q8 源反量化后重新量化为 Q8_0，布局与 `mtp_qwen4_rt.py` 完全相同：dense.bin 1,148,401,664 B / 28 张量，experts.bin 855,638,016 B）。
 - 新配置（128K、256K 两档，V8 30 项 env、`--expert-cache 0 --mmap-experts`、spec 6、MTP、不含 `--kv-grow`）：`configs\strata-gsq-kq73-{agentic387,iq3xxs,ud-q4-k-xl}-{128k,256k}.json`；启动器 `run\gsq-v8-kq-73d9031\run-GSQ-KQ73-*.bat`。
 - 新引擎冒烟（三个模型均 READY 并正常回答）：Agentic387 33 token 有效 Python；GSQ-RCO-IQ3_XXS 22 token、短提示解码 310.1 tok/s（drafts 19/20）；UD-Q4_K_XL 69 token 有效 Python。均为首次冷启动请求，含预热时间。
+
+## 11. 2026-12-27 更新：合并上游 029cfa4（304 个提交）与 Windows 构建
+
+- 上游区间：`73d9031..029cfa4`（304 个提交，约 75 个文件的重构与算子/解码优化），合并提交 `4022f01`；Windows 适配提交 `39dd31f`。
+- 冲突仅两处：`serve/server.py`（保留 V8 的 startup-VRAM 预热重试 + 上游 `_selftest`/方法，`py_compile` 通过）、`src/kernels/cuda/iq_kernels.cu`（`Fmt<42>` 跟上游 `auto dot`，我们新增的 `Fmt<10>/Fmt<11>` 也用 `auto`）。上游 `STRATA_GU/D_FMTS` 仍不含 10/11——Q2_K/Q3_K 只在本分支。
+- Windows 构建修复（提交 `39dd31f`）：
+  1. `kq_wmma.cuh` 在 `__device__` 里的 `std::memcpy` → `__builtin_memcpy`；
+  2. `verify.cpp` 两处 own-dispatch 守卫补 `!defined(_WIN32)`（Windows 走 `own_dispatch_marks(false)`），并把与 `winnt.h` 的 `OUT` 宏冲突的枚举成员改名为 `kOut`；
+  3. `generate.cpp` 新增的 `setenv` → 我们的 `strata_setenv`（`_putenv_s` 包装）；
+  4. `vmm.cpp` 两处 `peer_wire_ready`（Windows 无 `launch_list.cpp`）包 `#if !defined(_WIN32)`；
+  5. `CMakeLists.txt`：`launch_list.cpp` 与 `--wrap` 仍仅非 Windows，`mtp_batch.cpp/cu` 在所有平台编译（内部 own-dispatch 用法按平台裁剪）；`verify_kernels.cu` 把 HSA 的 own-dispatch probe/mark 与纯 HIP 的 `gdn_lazy.cuh` 拆成两个守卫。
+- 上游对 Windows 仍保留的排除（不移植，原因）：`own_dispatch.hpp`/`launch_list.hpp`/`own_dispatch_mark.hpp` 依赖 ROCr AQL 直发（HSA，Linux 专属）；TP 双卡 verify 自 `ab2a808` 起在 Windows 默认 inline（issue #25），单卡保留 launcher 线程；`STRATA_VERIFY_ASYNC_LAUNCH=1` 可强制线程。issue #44（`q8_gpu_order.cpp` 的 `sys/mman.h`）在本分支早已用 Win32 文件映射实现，不受影响。
+- 新引擎目录 `engines\gsq-v8-kq-029cfa4`（`strata.exe` 65.00 MB，`strata 0.1.49.1`）；配置 `configs\strata-gsq-kq029-{iq3xxs,q3k,agentic387,ud-q4-k-xl}-{128k,256k}.json`（8 份，128K/256K 两档，V8 30 项 env，`--expert-cache 0 --mmap-experts`，spec 6 + MTP 1207，不含 `--kv-grow`）；启动器 `run\gsq-v8-kq-029cfa4\run-GSQ-KQ029-*.bat`（8 个）。旧引擎 `gsq-v8-kq-73d9031` 与旧配置保留可回退。
+- A/B（同一台 RX 7900 XTX，同配置同 env，temperature 0，旧=`gsq-v8-kq-73d9031`，新=`gsq-v8-kq-029cfa4`）：
+  - GSQ-RCO-IQ3_XXS 128K 短代码 decode：旧 418.4 / 354.3 / 288.2 → 新 **428.7 / 365.5 / 339.0** tok/s；
+  - IQ3_XXS 42,106-token 中文提示 prefill：旧 6243.4（TTFT 6.7 s）→ 新 **6250.1**；
+  - Q3_K 42K prefill：旧 5704.5 → 新 **5729.0**；短代码 decode 两者互有胜负（113/200/169 vs 113/179/196）；
+  - `GPU_MAX_HW_QUEUES=8`（单卡）428.7 / 377.1 / 337.8，与默认一致 → 不写进配置。
+- 结论：新引擎无回退、略优于旧；issue #37 提到的 Windows decode 变慢在本机旧→新对照里没有复现（我们额外做了 issue #44 的 Win32 mmap 与 `pin_budget/arena_shm` 等价修复）。
+- 冒烟：Q3_K 128K READY 16 s，正确输出 `mul` 代码（38 token、100.3 tok/s、drafts 30/34）；Agentic387-UD-Q5_K_XL 128K READY 18 s，正确输出 `mul` 代码（43 token，冷态 18 tok/s，该模型专家 22.9 GB 只有部分驻留）。
+- Q3_K 融合 prefill 在新引擎上仍然生效：同一条 42,106-token 提示，`STRATA_PF_Q3K_PAIR=1` **5417.3 tok/s** vs `=0` **4437.5 tok/s**（+22%），日志出现 `strata: GSQ Q3_K FP16 pair active (11/11)`；关掉时该行不出现、走通用路径。
