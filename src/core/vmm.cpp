@@ -385,7 +385,9 @@ void vmm_peer_probe(const int* cards, int n) {
     (void) hipSetDevice(was);
     if (e == nullptr && worst < 10.0) return;
     g_peers_slow = true;
+#if !defined(_WIN32)   // [win] launch_list.cpp (the peer wire) is not built on Windows: copies take hipMemcpyAsync
     peer_wire_ready(cards, n);
+#endif
     std::fprintf(stderr, "strata vmm: opening memory to the other card takes up to %.0f ms here: copies between the cards go through a buffer both reach "
                          "(STRATA_PEER_WIRE=0: they do not)\n", worst);
 }
@@ -439,7 +441,9 @@ bool vmm_peer_ready(const void* p, uint64_t bytes, int dev, bool copying) {
             static const bool may = [] { const char* e = std::getenv("STRATA_PEER_WIRE"); return !(e && e[0] == '0'); }();
             if (may && all_ms > 40.0 && all_ms / (double) all_n > 2.0 && !g_peers_slow.load() && r->dev_ >= 0) {
                 const int two[2] = {r->dev_, dev};
-                peer_wire_ready(two, 2);
+            #if !defined(_WIN32)
+    peer_wire_ready(two, 2);
+#endif
                 g_peers_slow = true;
                 std::fprintf(stderr, "strata vmm: opening memory to the other card is slow (%.0f ms for %lld chunks): copies between the cards go through a "
                                      "buffer both reach from here on\n", all_ms, (long long) all_n);

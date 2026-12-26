@@ -14,7 +14,8 @@ typedef int i8 __attribute__((ext_vector_type(8)));
 struct Row { i4 a, b; float fa, fb, fm; };
 struct Raw { uint32_t v[8], h[8], s[4]; };   // the bytes a row() needs: loaded for U super-blocks at once, so their latencies overlap
 template <int FMT> struct Dec;
-__device__ __forceinline__ __half2 as_half2(uint32_t v) { __half2 h; std::memcpy(&h, &v, 4); return h; }
+// [win] std::memcpy is a host function here (ROCm 10.2 clang on Windows rejects it in a __device__ body); the builtin is the same store
+__device__ __forceinline__ __half2 as_half2(uint32_t v) { __half2 h; __builtin_memcpy(&h, &v, 4); return h; }
 __device__ __forceinline__ float h1(uint32_t v) { return __half22float2(as_half2(v)).x; }   // the half in the low 16 bits
 template <int FMT, int BYTES, int QS> struct DecK {   // Q4_K, Q5_K
     static constexpr int B = BYTES; static constexpr bool MIN = true;

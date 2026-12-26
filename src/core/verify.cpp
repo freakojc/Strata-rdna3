@@ -6063,7 +6063,11 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err
 #if __has_include("strata/core/geometry_selected.hpp")
     // [claude 12-24] own_dispatch_mark.hpp (STRATA_OD_BESIDE=0: every launch waits for the one before)
     static const bool od_beside = [] { const char* v = std::getenv("STRATA_OD_BESIDE"); return !(v && v[0] == '0'); }();
+#if defined(STRATA_USE_HIP) && !defined(_WIN32)
     strata::kernels::own_dispatch_marks(od_beside && own_dispatch_enabled() && !prof_on_);
+#else
+    strata::kernels::own_dispatch_marks(false);   // [win] own dispatch (AQL replay) is not built here
+#endif
 #endif
     row_base_ = hbase;
     for (int t = 0; t < S; ++t) brow_[t] = rows[t];
@@ -6235,7 +6239,11 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
     // reads what another writes.  48 launches of ~3 us one after another took 0.33 ms a window (STRATA_COMMIT_BESIDE=0: as before)
     static const bool beside_on = [] { const char* v = std::getenv("STRATA_COMMIT_BESIDE"), *w = std::getenv("STRATA_OD_BESIDE"); return !(v && v[0] == '0') && !(w && w[0] == '0'); }();
     struct Marks { ~Marks() { strata::kernels::own_dispatch_marks(false); } } marks_off;
+#if defined(STRATA_USE_HIP) && !defined(_WIN32)
     strata::kernels::own_dispatch_marks(beside_on && own_dispatch_enabled() && !prof_on_);
+#else
+    strata::kernels::own_dispatch_marks(false);   // [win] own dispatch (AQL replay) is not built here
+#endif
 #endif
     try {
         for (int t = 0; t < S; ++t)
@@ -6603,7 +6611,8 @@ bool Verifier::instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, cons
 // [claude 12-24] STRATA_WIN_PHASES=1: where the host's part of a tensor-parallel batch window goes (us a window, every 256)
 namespace {
 struct WinPhases {
-    enum { OUT, STAGE_A, STAGE_B, LAUNCH_A, LAUNCH_B, SERVE, SYNC_A, SYNC_B, PICK, N };
+    // [win] kOut: winnt.h defines OUT (a SAL annotation) and would rename this member
+    enum { kOut, STAGE_A, STAGE_B, LAUNCH_A, LAUNCH_B, SERVE, SYNC_A, SYNC_B, PICK, N };
     bool on = [] { const char* e = std::getenv("STRATA_WIN_PHASES"); return e && e[0] == '1'; }();
     double us[N] = {}, ple = 0;
     int64_t n = 0;
@@ -6612,13 +6621,13 @@ struct WinPhases {
         if (!on) return;
         const auto now = std::chrono::steady_clock::now();
         const double d = std::chrono::duration<double, std::micro>(now - last).count();
-        if (last.time_since_epoch().count() != 0 && !(k == OUT && d > 5000.0)) us[k] += d;   // (a prompt read between windows is not counted)
+        if (last.time_since_epoch().count() != 0 && !(k == kOut && d > 5000.0)) us[k] += d;   // (a prompt read between windows is not counted)
         last = now;
     }
     void end() {
         if (!on || ++n % 256 != 0) return;
         std::fprintf(stderr, "strata window phases, us a window: between %.0f, stage %.0f + %.0f (ngram rows %.0f), launch %.0f + %.0f, serve %.0f, "
-                             "wait %.0f + %.0f, picks %.0f\n", us[OUT] / 256, us[STAGE_A] / 256, us[STAGE_B] / 256, ple / 256, us[LAUNCH_A] / 256,
+                             "wait %.0f + %.0f, picks %.0f\n", us[kOut] / 256, us[STAGE_A] / 256, us[STAGE_B] / 256, ple / 256, us[LAUNCH_A] / 256,
                      us[LAUNCH_B] / 256, us[SERVE] / 256, us[SYNC_A] / 256, us[SYNC_B] / 256, us[PICK] / 256);
         for (double& u : us) u = 0;
         ple = 0;
@@ -6970,7 +6979,7 @@ bool Verifier::run_slot_rows_tp(const int* rows, int S, const int32_t* tokens, c
         for (Verifier* x : v)
             if (x->hs_avail_ && x->hs_mode_ != want) x->tp_hs_mode(want);
     }
-    g_wph.at(WinPhases::OUT);
+    g_wph.at(WinPhases::kOut);
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
     // [claude 12-24] the n-gram rows are read from the table after the launch, once for both cards: layer 1 waits for them at
     // the PLE flag, and layer 0 runs meanwhile.  Before, both cards idled through two equal reads (267 us a 16-row window on a

@@ -3154,7 +3154,7 @@ int main(int argc, char** argv) {
         // 58 streams sat on 9 hardware queues, the verify windows' queue holding 12 of them (the TP exchange and the adapt
         // stream too: a window can then wait forever).  Off: 16 queues, none of these shared; 1K, 16 streams +1.4 % (2 pairs,
         // a second test machine).  The runtime of ROCm 7 knows the variable too.  A value the user set stays.
-        if (tp) setenv("DEBUG_HIP_DYNAMIC_QUEUES", "0", 0);
+        if (tp) strata_setenv("DEBUG_HIP_DYNAMIC_QUEUES", "0", 0);   // [win] setenv is POSIX; the helper wraps _putenv_s
     }
 #endif
 #if defined(STRATA_USE_HIP) && defined(__linux__)

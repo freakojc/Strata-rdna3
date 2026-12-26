@@ -2481,7 +2481,7 @@ void tp_wait_epoch(const uint32_t* flag, const uint32_t* epoch_d, uint32_t k, vo
 
 }  // namespace strata::kernels
 
-#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
+#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)   // own dispatch: HSA, Linux only
 // [claude] q4aql-20261207 (not compiled into the Flash-Next shape): own-packet decode dispatch (strata/core/own_dispatch.hpp)
 // finds the HSA queue HIP submits a stream's work to: one wave reports its queue pointer (the AQL queue's hsa_queue_t)
 // and the address of its own dispatch packet (inside that queue's ring, a cross-check), then a ready word.
@@ -2502,7 +2502,16 @@ thread_local bool t_od_marks = false;
 }  // namespace
 void own_dispatch_marks(bool on) { t_od_marks = on; }
 void own_dispatch_mark(cudaStream_t stream) { if (t_od_marks) own_dispatch_mark_kernel<<<1, 1, 0, stream>>>(STRATA_OD_MARK_MAGIC); }
-#if __has_include("strata/core/geometry_selected.hpp")
+namespace {   // [claude 12-21] rel21b: the stream registry's queue probe (hip_compat/cuda_runtime.h strata_streams)
+struct StreamProbeReg {
+    StreamProbeReg() { strata_streams::g_probe = [](unsigned long long* o, hipStream_t s) { own_dispatch_probe(o, s); }; }
+} g_stream_probe_reg;
+}  // namespace
+}  // namespace strata::kernels
+#endif
+
+#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP)   // [win] gdn_lazy.cuh: plain HIP kernels, built here too
+namespace strata::kernels {
 namespace {
 #include "gdn_lazy.cuh"
 }  // namespace
@@ -2551,11 +2560,5 @@ void gdn_lazy_settle(float* state, int64_t state_stride, float* pend, int64_t pe
     gdn_lazy_settle_kernel<<<dim3((unsigned) h_v, (unsigned) n_layers), dim3(S, RG), 0, (cudaStream_t) stream>>>(state, (long long) state_stride, pend, (long long) pend_stride, h_v);
     check("gdn_lazy_settle");
 }
-#endif
-namespace {   // [claude 12-21] rel21b: the stream registry's queue probe (hip_compat/cuda_runtime.h strata_streams)
-struct StreamProbeReg {
-    StreamProbeReg() { strata_streams::g_probe = [](unsigned long long* o, hipStream_t s) { own_dispatch_probe(o, s); }; }
-} g_stream_probe_reg;
-}  // namespace
 }  // namespace strata::kernels
 #endif

@@ -324,16 +324,22 @@ bool MtpBatch::begin(const float* hidden, const Row* rows, int T, int S, std::st
         }
         if (cudaGraphGetNodes(graph, nullptr, &nodes) != cudaSuccess) { nodes = 0; (void) cudaGetLastError(); }
         cudaGraphDestroy(graph);
+#if !defined(_WIN32)   // [win] own dispatch (AQL packet replay) is not built on Windows: HIP graphs only
         if (od_ == nullptr && own_dispatch_enabled()) od_ = new OwnDispatch(device_, cs_);
         if (od_ != nullptr) od_->note(x, nodes);
+#endif
         std::fprintf(stderr, "strata mtp batch: %d rows, %d drafts, %d words: %zu launches\n", Tp, S, nv, nodes);
         it = execs_.emplace(key, x).first;
     }
     STRATA_MIXER_LAUNCH(device_, cs_, "the batched MTP drafter's round");   // (debug builds)
     cudaError_t oe = cudaSuccess;
+#if !defined(_WIN32)
     const bool own = od_ != nullptr && od_->launch(it->second, 0, oe, [this](cudaGraphExec_t e) {
         for (auto& p : execs_) if (p.second == e) return true;
         return false; });
+#else
+    const bool own = false;   // [win] own dispatch is not built here
+#endif
     if (!own) oe = cudaGraphLaunch(it->second, cs_);
     if (oe != cudaSuccess) { stuck_ = oe == cudaErrorLaunchTimeout; err = std::string("mtp batch: launch: ") + cudaGetErrorString(oe); return false; }
     (void) cudaStreamQuery(cs_);
