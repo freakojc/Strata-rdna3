@@ -8,6 +8,8 @@ setup).  Every outside effect is mocked: no GPU, no downloads, nothing written o
 """
 from __future__ import annotations
 
+import os
+os.environ.setdefault("STRATA_TEST_NVIDIA", "1")    # this fork stops on NVIDIA cards; the shared NVIDIA code stays tested through this switch
 import contextlib
 import io
 import json
@@ -56,7 +58,9 @@ def normalize(v, t: Path):
     if isinstance(v, list):
         return [normalize(x, t) for x in v]
     if isinstance(v, str):
-        return re.sub(rf"(?<![w.-]){re.escape(setup.EXE)}(?![w.-])", "<EXE>", v.replace(str(t), "<T>").replace("\\", "/"))   # #973: only the whole name, not "strata-x.log" on Linux
+        v = v.replace(str(t), "<T>").replace("\\", "/")
+        v = re.sub(rf"/{re.escape(setup.VEXE)}$", "/strata-vision.exe", v)    # the image encoder: the baseline has Windows' name
+        return re.sub(rf"(?<![w.-]){re.escape(setup.EXE)}(?![w.-])", "<EXE>", v)   # #973: only the whole name, not "strata-x.log" on Linux
     return v
 
 
@@ -103,6 +107,7 @@ def install(ram, found, argv, answers=None, extra=(), avx512=False, configs=()):
             mock.patch.object(setup, "ram_gb", lambda: ram),
             mock.patch.object(setup, "cpu_info", lambda: ("Test CPU", True, avx512)),
             mock.patch.object(setup, "cpu_cores", lambda: None),   # #642: not a hybrid CPU
+            mock.patch.object(setup.os, "cpu_count", lambda: 12),   # the image encoder's threads: half of it, 6 in the baseline
             mock.patch.object(setup, "page_file_gb", lambda: 16.0),
             mock.patch.object(setup, "is_wsl", lambda: False),
             mock.patch.object(setup, "rotational_disk", lambda p: None),   # #605: the test PC's own disk

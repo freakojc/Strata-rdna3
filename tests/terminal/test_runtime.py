@@ -49,7 +49,7 @@ class RuntimeTests(unittest.TestCase):
                           "    if line.startswith(('GEN ', 'BGEN ')):\n"
                           "        slot = int(line.split()[1]) if line.startswith('BGEN ') else None\n"
                           "        if Path('fail-generation').exists():\n"
-                          "            print('ERR generation-failed', flush=True)\n"
+                          "            print('ERR bad request: generation-failed', flush=True)\n"
                           "            continue\n"
                           "        if Path('empty-generation').exists():\n"
                           "            print('DONE 0 1 1.0 0.0 stop 0 0 0', flush=True)\n"
@@ -875,9 +875,11 @@ class RuntimeTests(unittest.TestCase):
         self.assertTrue(runtime.verify("local", timeout=10)["generation_ready"])
 
     def test_failed_generation_probe_does_not_report_ready(self):
+        # (a refusal the server knows the engine goes on after: any other ERR is answered only once it has waited
+        # Engine.ERR_EXIT_WAIT_S for the engine to end)
         engine = self.root / "engine.py"
         engine.write_text(engine.read_text().replace("        print('T 97', flush=True)",
-                                                      "        print('ERR probe-failed', flush=True)\n        continue"))
+                                                      "        print('ERR bad request: probe-failed', flush=True)\n        continue"))
         result = runtime.start("local", wait=10, shutdown_timeout=2)
         self.assertFalse(result["ok"])
         self.assertEqual(result["state"], "failed")
@@ -902,6 +904,50 @@ class RuntimeTests(unittest.TestCase):
         flag.unlink()
         self.assertTrue(runtime.verify("local", timeout=10)["generation_ready"])
 
+    def test_a_long_verify_does_not_hold_status_or_stop(self):
+        runtime.start("local", wait=10, shutdown_timeout=2)
+        engine = self.root / "engine.py"
+        engine.write_text(engine.read_text().replace("        print('T 97', flush=True)",
+                                                     "        import time; time.sleep(4)\n        print('T 97', flush=True)"))
+        self.assertTrue(runtime.stop("local")["ok"])
+        self.assertTrue(runtime.start("local", wait=20, shutdown_timeout=2)["generation_ready"])
+        done = []
+        worker = threading.Thread(target=lambda: done.append(runtime.verify("local", timeout=20)))
+        worker.start()
+        time.sleep(0.5)
+        began = time.monotonic()
+        self.assertEqual(runtime.status("local")["state"], "ready")
+        self.assertLess(time.monotonic() - began, 1.5)
+        self.assertEqual(done, [])
+        worker.join(20)
+        self.assertTrue(done[0]["generation_ready"])
+
+    def test_a_stop_ends_a_restart_under_way(self):
+        runtime.start("local", wait=10, shutdown_timeout=2)
+        engine = self.root / "engine.py"
+        engine.write_text(engine.read_text().replace("print('READY 4096 stop', flush=True)",
+                                                     "import time; time.sleep(8)\nprint('READY 4096 stop', flush=True)"))
+        done = []
+
+        def restart():
+            try:
+                done.append(runtime.restart("local", timeout=40, startup_wait=30))
+            except Exception as exc:                     # noqa: BLE001 - the owner may be gone before it answers
+                done.append({"ok": False, "error": str(exc)})
+        worker = threading.Thread(target=restart)
+        worker.start()
+        time.sleep(1.5)
+        self.assertEqual(runtime.status("local")["state"], "starting")
+        began = time.monotonic()
+        runtime.stop("local")
+        self.assertLess(time.monotonic() - began, 14)
+        worker.join(30)
+        self.assertFalse(done[0]["ok"])
+        deadline = time.monotonic() + 8
+        while runtime._read_state("local") is not None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertIsNone(runtime._read_state("local"))
+
     def test_failed_generation_after_profile_edit_rolls_back_prior_launch(self):
         first = runtime.start("local", wait=10, shutdown_timeout=2)
         self.assertTrue(first["generation_ready"])
@@ -909,7 +955,7 @@ class RuntimeTests(unittest.TestCase):
         engine.write_text(engine.read_text().replace(
             "        print('T 97', flush=True)",
             "        if slot is not None:\n"
-            "            print('ERR batch-probe-failed', flush=True)\n"
+            "            print('ERR bad request: batch-probe-failed', flush=True)\n"
             "            continue\n"
             "        print('T 97', flush=True)"))
         profiles.set_values("local", ["parallel=2"])

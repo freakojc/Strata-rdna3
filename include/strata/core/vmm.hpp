@@ -21,10 +21,24 @@ VmmChunk vmm_chunk_new();
 void vmm_chunk_free(VmmChunk h);
 #if __has_include("strata/core/geometry_selected.hpp")
 /// [claude] q4ctx-20261208: reserves `bytes` of addresses once, at start-up before any host-to-device copy, from which every
-/// later VmmRange takes its addresses (never handed back).  HIP: a range reserved later can land on the addresses of a
+/// later VmmRange takes its addresses (and gives them back: address_book.hpp).  HIP: a range reserved later can land on the addresses of a
 /// freed pageable host buffer that was a copy source, and the GPU then faults in chunks mapped there ("page not present",
 /// the TP pair's elastic K/V).  False: not reserved (the ranges reserve their own addresses, as before).
 bool vmm_reserve_arena(uint64_t bytes);
+/// [claude 12-25] a range's chunks are mapped on their own card only.  Another card is given its access to the chunks of [p, p + bytes) here:
+/// a read opens the buffers it exchanges before it starts, while nothing uses them (Prefill::run_tp); any other copy is prepared when it is
+/// queued (launch_list.cpp: vmm_owner).  A copy that touches a chunk its card cannot reach never ends, without a word from the driver.
+/// It is an import of each 2 MiB chunk: 0.3 ms, on some kernels 20 to 100 - for the whole expert cache and K/V, minutes at the start.
+/// Addresses outside every range: true, nothing to do.
+bool vmm_peer_ready(const void* p, uint64_t bytes, int dev, bool copying = false);
+int vmm_owner(const void* p);   ///< the card a range's chunk at `p` is on (-1: not in a range)
+bool vmm_open_to(const void* p, uint64_t bytes, int dev);   ///< `dev` reaches all of [p, p + bytes) already
+/// Where opening a chunk is slow (one custom kernel: 0.3 or 200 ms, no telling which) nothing is opened while requests run: the copies between
+/// the cards go through a small buffer on the receiving or the sending card that both reach since the start (launch_list.cpp).  `vmm_peer_probe`
+/// measures it, before anything else is allocated.  STRATA_PEER_WIRE=1 / 0: always / never.
+void vmm_peer_probe(const int* cards, int n);
+bool vmm_peers_slow();
+void peer_wire_ready(const int* cards, int n);   ///< launch_list.cpp: allocates those buffers
 #endif
 
 class VmmRange {
@@ -58,6 +72,13 @@ private:
     bool commit_run(int64_t lo, int64_t hi);
     unsigned long long base_ = 0;
     std::vector<VmmChunk> h_;   // per chunk: its physical chunk, 0 = unmapped
+#if __has_include("strata/core/geometry_selected.hpp")
+    friend bool vmm_peer_ready(const void* p, uint64_t bytes, int dev, bool copying);
+    friend int vmm_owner(const void* p);
+    friend bool vmm_open_to(const void* p, uint64_t bytes, int dev);
+    std::vector<uint8_t> on_;   // per chunk: the cards it is mapped on (bit = card)
+    int dev_ = -1;              // the card its chunks are on
+#endif
 };
 
 template <class Take> bool VmmRange::map_range(int64_t lo, int64_t hi, Take take) {

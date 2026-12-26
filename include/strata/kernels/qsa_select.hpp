@@ -45,6 +45,13 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
 bool qsa_block_scores_slots(const float* const* pooled, const float* const* dead, const float* q_idx,
                             const int32_t* steps, int64_t nq, int64_t max_blocks, const QsaShapes& s, float* scores,
                             void* stream);
+#if __has_include("strata/core/geometry_selected.hpp")
+/// [claude 12-24] the single-query scores of up to 32 rows, each with its own slot's keys, in one launch: bit for bit the one-row calls.
+inline constexpr int kScoreRowsMax = 32;
+/// pages: the keys lie in the shared K/V pool's key arena (`pooled`), block b of row z in arena row pages[z][b]; null: `pooled` is the slot's own array.
+bool qsa_block_scores_window(const float* const* pooled, const float* const* dead, const float* q_idx, const int32_t* steps, int64_t nq,
+                             int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, const int32_t* const* pages = nullptr);
+#endif
 /// QSAROWS (docs/QSAROWS.md): block_scores_multi_kernel's scores for a call of up to 4 queries, bit for bit, with the
 /// queries in registers and the four heads reduce-scattered (six shuffles instead of twenty a block and query).
 /// qsa_block_scores takes it with STRATA_QSA_ROWS=1; false (nothing launched) above 4 queries or on another geometry.
@@ -91,6 +98,8 @@ bool qsa_block_topk_cluster(const float* scores, const int32_t* steps, int64_t n
 /// [claude] q4ctx: > 0 - no uncounted call's query has more blocks than this (the elastic K/V's mapped indexer rows)
 void qsa_topk_set_decode_reach(int64_t blocks);
 void qsa_topk_set_capture_reach(int64_t cells);   // [claude] q4ctx cycle: a short-window capture's reach (0: off)
+/// [claude 12-22] a query below this position fits the small register kernel (33 x 1,024 blocks of 4 cells = 135,168 cells)
+constexpr int64_t kTopkSmallCells = 135000;
 /// [claude q4reg 12-10] true once a multi-CTA (STRATA_TOPK_SPLIT_MIN) capture's top-k fell back to a kernel the decode reach
 /// picks; while false those graphs read no reach (the split kernels size by the capacity), so a grown K/V keeps them
 bool qsa_topk_split_used_reach();

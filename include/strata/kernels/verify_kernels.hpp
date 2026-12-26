@@ -56,9 +56,10 @@ struct GdnConvGroups {
     int n = 0;
     int row_grp[32] = {};
 };
+// part 0: both in one launch; [claude 12-24] 1: the a/b rows only (they read this layer's input, not qkv), 2: the convolutions only - the same bytes
 void gdn_conv_ab_groups(const GdnConvGroups& groups, const float* qkv, const float* conv_w, float* h, int channels, int qk_heads,
                         float eps, bool commit, const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt,
-                        const float* ssm_a, float* gate, float* beta, int n_embd, int h_v, int n_rows, void* stream);
+                        const float* ssm_a, float* gate, float* beta, int n_embd, int h_v, int n_rows, void* stream, int part = 0);
 #endif
 void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt, const float* ssm_a,
                   float* gate, float* beta, int n_embd, int h_v, int n_tok, void* stream);
@@ -88,6 +89,32 @@ struct GdnGroups {
     int ntok[kGdnSlotsMax] = {};
     int n = 0;
 };
+#if __has_include("strata/core/geometry_selected.hpp")
+/// [claude 12-24] gdn_lazy.cuh: a self-committing window's recurrence with the state written back every kGdnPend-th token; the
+/// updates in between are kept in `pend` (gdn_pend_floats(h_v) a layer and slot, zeroed before the first use) and replayed: bitwise the eager step.
+#ifndef STRATA_GDN_PEND
+#define STRATA_GDN_PEND 4
+#endif
+inline constexpr int kGdnPend = STRATA_GDN_PEND;
+inline constexpr int64_t gdn_pend_floats(int64_t h_v) { return h_v * (kGdnPend * 2 * 128 + 32); }
+struct GdnPendRef { float* pend[kGdnSlotsMax] = {}; };
+void gdn_step_norm_groups_lazy(const GdnGroups& groups, const GdnPendRef& pend, const float* h, int conv_channels, const float* gate, const float* beta,
+                               const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, void* stream, void* xq_out);
+/// [claude 12-24] a window whose rows are checked before they count (groups of 1 .. gdn_lazy_multi_rows() rows): the rows' updates are left
+/// uncounted in `pend`; the batch commit calls gdn_lazy_keep (each group's count + its kept rows, *g.keep[i]; pend.pend[i]: the group's
+/// first layer's block, layers at pend_stride floats) and no longer reads or writes the recurrence state.  false: not taken (nothing launched).
+/// The count may then be kGdnPend: gdn_lazy_settle before gdn_step_norm_groups_lazy runs on that state (it replays kGdnPend - 1)
+inline constexpr int gdn_lazy_multi_rows() { return kGdnPend; }
+bool gdn_step_norm_groups_lazy_multi(const GdnGroups& groups, const GdnPendRef& pend, const float* h, int conv_channels, const float* gate, const float* beta,
+                                     const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, void* stream, void* xq_out);
+/// The convolutions (gdn_conv_ab_groups part 2) and that step in one launch, h not written.  false: not taken (nothing launched)
+bool gdn_conv_step_lazy(const GdnConvGroups& conv, const float* qkv, const float* conv_w, float conv_eps, const GdnGroups& groups, const GdnPendRef& pend,
+                        int conv_channels, const float* gate, const float* beta, const float* z, const float* gamma, float eps, float* y, int h_k, int h_v,
+                        void* stream, void* xq_out);
+void gdn_lazy_keep(const GdnCommitSlots& g, const GdnPendRef& pend, int64_t pend_stride, int h_v, int n_layers, void* stream);
+/// a slot's pending updates written into its state (n_layers layers, strides in floats); nothing pending: no change
+void gdn_lazy_settle(float* state, int64_t state_stride, float* pend, int64_t pend_stride, int h_v, int n_layers, void* stream);
+#endif
 /// gdn_step_norm_multi over several slots' groups at once (the generic kernel, grid.y = group; per group the
 /// same arithmetic as one call each: bit-identical).  `commit`: every group keeps *keep[i] tokens, no outputs used.
 void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_channels, const float* gate, const float* beta,

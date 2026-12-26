@@ -18,6 +18,7 @@
 #include "strata/core/weights.hpp"
 
 #include <cstdint>
+#include <atomic>
 #include <functional>
 #include <future>
 #include <memory>
@@ -82,6 +83,8 @@ public:
 
     /// With borrowed buffers: lay them out again for chunks of `chunk` tokens (at most `init`'s) in `borrow` - a
     /// request lends only the slots its prompt needs.  The stream must be idle (between prompts).
+    /// [claude 12-24] Waits for every stream of this object that may still touch its buffers.  false: a stream failed.
+    bool settle();
     bool relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err);
     int64_t chunk() const;
 
@@ -189,6 +192,19 @@ public:
     /// Positions [pos0, pos0 + n) holding `tokens`; `ss.ple_prev` must be the two tokens before pos0 (oldest
     /// first, -1 for none) and is advanced to the last two of these.
     bool run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
+#if __has_include("strata/core/geometry_selected.hpp")
+    /// [claude 12-24] read-ahead of a layer split: run_ahead reads a one-chunk prompt through this (first) stage only and keeps
+    /// its rows; run_rest hands them to the stage after it and waits for the end.  Together they are run().  In between the
+    /// session of this stage holds that prompt's layers, and the later stage may still be reading the prompt before it.
+    /// Only where ahead_ready(n): both cards' helps have buffers of their own for n tokens.
+    bool run_ahead(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
+    bool run_rest(std::string& err);
+    bool ahead_held() const { return held_.on; }
+    void ahead_drop() { held_.on = false; }
+    bool ahead_ready(int64_t n) const;
+    /// called by run() when this stage is done with the prompt and the later one still reads it
+    std::function<void()> on_first_stage;
+#endif
 
     const PrefillStats& stats() const { return stats_; }
 
@@ -249,6 +265,17 @@ public:
     /// 149-prefetch (STRATA_RAM_ADAPT2): a layer's routed expert ids (T x k, -1 = none) after the prompt path downloaded them
     /// for its grouping on the host; a policy may count them. Not called on the paths that keep the ids on the GPU.
     std::function<void(int64_t layer, const int32_t* ids, int64_t n)> on_routes;
+#if __has_include("strata/core/geometry_selected.hpp")
+    /// run_tp only, on its first path: asked once before every chunk but the first (its offset in the run); true ends the read there on both
+    /// cards, as if the prompt ended there.  run_tp returns true and stopped_at() says how many tokens it read (-1: all of them).
+    std::function<bool(int64_t c0)> tp_stop;
+    /// [claude 12-25] run_tp only, on its first path: a pause between two layers of a chunk.  tp_pause_due is asked at every layer (by either
+    /// path's thread, under the link's lock: it only looks); true: both cards finish what they were given, tp_pause runs on run_tp's own thread
+    /// (decode windows for the running replies), and the read goes on.  Chunks and arithmetic stay as they are.  false of tp_pause ends the read
+    /// with its error.
+    std::function<bool()> tp_pause_due;
+    std::function<bool(std::string&)> tp_pause;
+#endif
     int64_t stopped_at() const { return stopped_at_; }
     /// Grows this stage's (and the later stages') pinned upload slots to what a text chunk of `T` tokens uploads, so
     /// a run of such chunks allocates no pinned memory (STRATA_PIPED_CONCURRENT: an allocation or free on the read's
@@ -332,6 +359,11 @@ public:
     /// layers' hot experts in its cache (its table maps its own cache for every layer): a helped one-chunk prompt has
     /// the helper compute those experts from its cache instead of this card streaming them (STRATA_HELP_PEER_RES=0: off)
     void set_help_peer_residency(bool on) { help_peer_res_ = on; }
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude 12-23] pinned owners: the card that computes each expert ([layer * n_expert + e], this path's card = `me`), also in a helped read: an
+    // expert no card holds is streamed to its owner.  By turns, as before, the split followed what was in VRAM, and with it the rounding.
+    void set_expert_owner(std::vector<uint8_t> own, uint8_t me) { expert_owner_ = std::move(own); owner_me_ = me; }
+#endif
     void set_dp(Prefill* peer, core::SessionState* foreign, int64_t own_lb, int64_t own_le, std::shared_ptr<DpLink> link,
                 int index);
     bool dp_ready() const { return dp_link_ != nullptr; }
@@ -349,10 +381,21 @@ public:
     /// Chunks of up to `chunk` tokens (and the layouts').  The drafter's GPU (b) reports at least the prompt's last
     /// `min_last` positions through its on_chunk.  false with err "prefill TP: ..." before anything ran: not applicable
     /// (the caller reads the prompt another way).
+    /// `exact`: chunks of `chunk` as it is (a part of a read whose chunk was evened out over the whole: segment_plan::tp_even_chunk).
     static bool run_tp(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, int64_t pos0, int64_t chunk,
-                       int64_t min_last, std::string& err);
+                       int64_t min_last, std::string& err, bool exact = false);
+    /// [claude 12-21] the TP read's exchange stream and its events, made now (run_tp made them at the first read: a first
+    /// read at 256K with streamed batch slots came after the K/V switch had taken the VRAM, and hipStreamCreate
+    /// crashed inside the runtime, SIGSEGV).  Called once at serve start-up, on the card's device.
+    bool tp_warm(std::string& err);
+    /// [claude 12-23] after the streams' queues are probed (READY): tp_warm's exchange stream leaves the hardware queue of this card's prompt
+    /// stream (an exchange behind the next layer's kernels waits for them) and stays, instead of a new one with a new queue at every read
+    void tp_settle();
     /// STRATA_TP_PREFILL=1 (default off)
     static bool tp_prefill_env();
+#if __has_include("strata/core/geometry_selected.hpp")
+    static int64_t tp_rows(int64_t chunk);   ///< [claude 12-22] the most rows of a chunk one card computes in a TP read
+#endif
     /// [claude] STRATA_TP_PREFILL_OWNROWS=1: a TP layout holds only its own rows (no other read may use it)
     static bool tp_ownrows_env();
     /// The layouts init / relayout / bytes_needed make from here on carve the TP exchange buffers (a TP read's loan) or
@@ -395,7 +438,9 @@ private:
     // Stage-1 pipeline: intermediate stages return after handing their chunk to
     // the direct successor. The public run() drains the chain once at prompt end.
     bool run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
+    bool run_chunks(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);   ///< run_impl's body; may throw
     bool drain_pipeline(std::string& err);
+    std::atomic<int64_t> kv_reach_{0};   ///< the cell the prompt being read ends at
 
     int64_t stage_lb_ = 0, stage_le_ = -1;
     // [claude] DP: see set_dp
@@ -404,6 +449,10 @@ private:
     int64_t dp_own_lb_ = 0, dp_own_le_ = 0;
     bool dp_full_res_ = false;   // [claude] this card's table maps its own cache for every layer (TP by id)
     bool help_peer_res_ = false; // [claude] set_help_peer_residency
+#if __has_include("strata/core/geometry_selected.hpp")
+    std::vector<uint8_t> expert_owner_;   // set_expert_owner; empty: off
+    uint8_t owner_me_ = 0;
+#endif
     bool dp_foreign_shared_ = false;   // [claude] set_dp_foreign_shared
     std::shared_ptr<DpLink> dp_link_;
     int dp_index_ = 0;
@@ -446,6 +495,10 @@ private:
     Prefill* next_ = nullptr;
     Prefill* helper_ = nullptr;         ///< set_stage_helper
     bool single_chunk_ = false;         ///< a later stage: the prompt is one chunk (set by the stage before)
+#if __has_include("strata/core/geometry_selected.hpp")
+    bool tp_stop_here(int64_t c0);      ///< tp_stop's answer for this chunk, the same on both paths
+    bool tp_pause_here(int64_t l, std::string& err);   ///< before layer l: the pause, if one is due
+#endif
     int64_t stopped_at_ = -1;           ///< stop_at_chunk ended the last run after this many tokens (-1: it read all)
     bool pipe_chunked_ = false;         ///< a later stage: the chunks came from a --prefill-pipe plan (set likewise)
     int64_t force_chunk_ = 0;           ///< force_chunk, for the next run (0: none)
@@ -462,6 +515,13 @@ private:
     std::string next_err_;
     std::future<bool> next_run_;
     int hand_buf_ = 0;
+#if __has_include("strata/core/geometry_selected.hpp")
+    struct Held { bool on = false, single = false, chunked = false; int64_t T = 0, p0 = 0, tap_rows = 0, tap_t0 = 0; int buf = 0; };
+    Held held_;
+    std::atomic<int64_t> help_own_T_{0};   ///< the tokens this stage's help can take with buffers and streams of its own (a running read holds the help itself elsewhere)
+    bool hold_ = false;                 ///< run_impl stops before the hand-over (run_ahead)
+    std::vector<int64_t> held_tokens_;
+#endif
 
     bool carve(std::size_t T, void* alloc);   // the device buffers of a chunk (prefill.cpp's Alloc)
     void release();                          // the destructor's cleanup (also `reset`'s)

@@ -1,8 +1,14 @@
 // src/core/tp.cpp - tensor-parallel decode: the half geometry, the exchange pages, the sliced weights (tp.hpp).
 #include "strata/core/tp.hpp"
+#if __has_include("strata/core/geometry_selected.hpp")
+#include "strata/dsv41/hip_extra.h"
+#endif
 
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/core/on_device.hpp"
+#if __has_include("strata/core/geometry_selected.hpp")
+#include "strata/core/conversation_snapshot.hpp"   // t_state_layers
+#endif
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/megakernel.hpp"
 #include "strata/kernels/kv_q4.hpp"
@@ -655,6 +661,9 @@ bool TpWeights::build(const WeightTable& full, const ModelGeometry& g, int rank,
 namespace {
 // A strided copy between two devices through a pinned staging buffer (no GPU-to-GPU peer access needed): `height`
 // rows of `width` bytes, pitches in bytes.
+#if __has_include("strata/core/geometry_selected.hpp")
+cudaStream_t half_stream(int d);
+#endif
 struct Stager {
     uint8_t* h = nullptr;
     size_t cap = 0;
@@ -678,6 +687,13 @@ struct Stager {
         for (int d = 0; d < 64; ++d) {
             if (!used[d]) continue;
             const OnDevice on(d);
+#if __has_include("strata/core/geometry_selected.hpp")
+            if (cudaStream_t q = half_stream(d); q != nullptr) {   // a stage's own half, the other stage still reading: these copies only
+                if (cudaStreamSynchronize(q) != cudaSuccess) { err = "tp: the hand-over copies failed"; return false; }
+                used[d] = false;
+                continue;
+            }
+#endif
             if (cudaDeviceSynchronize() != cudaSuccess) { err = "tp: the hand-over copies failed"; return false; }
             used[d] = false;
         }
@@ -705,6 +721,17 @@ bool peer_ready(int a, int b) {
     }
     return ok[a][b] > 0;
 }
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude 12-24] a stage's half moved while the other stage reads (t_state_layers): on a stream of its own.  The default stream
+// waits for every other stream of its card, so the copies and their sync waited for the whole read (measured: no overlap).
+bool half_move() { return t_state_layers.lo == 0 && t_state_layers.hi != INT64_MAX; }
+cudaStream_t half_stream(int d) {   // (the card is current; a priority stream has a hardware queue that is not the read's)
+    static cudaStream_t s[64] = {};
+    if (!half_move() || d < 0 || d >= 64) return nullptr;
+    if (s[d] == nullptr && cudaStreamCreateWithPriority(&s[d], cudaStreamNonBlocking, -1) != cudaSuccess) { (void) cudaGetLastError(); s[d] = nullptr; }
+    return s[d];
+}
+#endif
 bool copy2d(Stager& st, int ddev, void* dst, size_t dpitch, int sdev, const void* src, size_t spitch, size_t width,
             size_t height, std::string& err) {
     if (height == 0 || width == 0) return true;
@@ -716,20 +743,20 @@ bool copy2d(Stager& st, int ddev, void* dst, size_t dpitch, int sdev, const void
         // chunks works: a refused block is halved until it fits in a chunk, a single row goes as a 1D copy.  The bytes
         // copied are the same.
         struct Split {
-            static bool run(void* d, size_t dp, const void* s, size_t sp, size_t w, size_t h) {
-                if (cudaMemcpy2DAsync(d, dp, s, sp, w, h, cudaMemcpyDefault, 0) == cudaSuccess) return true;
+            static bool run(void* d, size_t dp, const void* s, size_t sp, size_t w, size_t h, cudaStream_t q) {
+                if (cudaMemcpy2DAsync(d, dp, s, sp, w, h, cudaMemcpyDefault, q) == cudaSuccess) return true;
                 (void) cudaGetLastError();
                 if (h == 1) {
-                    if (cudaMemcpyAsync(d, s, w, cudaMemcpyDefault, 0) == cudaSuccess) return true;
+                    if (cudaMemcpyAsync(d, s, w, cudaMemcpyDefault, q) == cudaSuccess) return true;
                     (void) cudaGetLastError();
                     return false;
                 }
                 const size_t h0 = h / 2;
-                return run(d, dp, s, sp, w, h0) &&
-                       run((uint8_t*) d + h0 * dp, dp, (const uint8_t*) s + h0 * sp, sp, w, h - h0);
+                return run(d, dp, s, sp, w, h0, q) &&
+                       run((uint8_t*) d + h0 * dp, dp, (const uint8_t*) s + h0 * sp, sp, w, h - h0, q);
             }
         };
-        if (!Split::run(dst, dpitch, src, spitch, width, height)) {
+        if (!Split::run(dst, dpitch, src, spitch, width, height, half_stream(ddev))) {
             err = "tp: a hand-over copy failed to start";
             return false;
         }
@@ -867,13 +894,19 @@ bool tp_state_move(const ModelGeometry& g, const ModelGeometry* tg, SessionState
         const int st = stage_of(l);
         SessionState& S0 = *stage_ss[st];
         const int d0 = stage_dev[st];
+#if __has_include("strata/core/geometry_selected.hpp")
+        if (l < t_state_layers.lo || l >= t_state_layers.hi) {   // [claude 12-24] another stage's half: moved on its own
+            if (is_qsa_layer(g, l)) ++qi; else ++gi;
+            continue;
+        }
+#endif
         if (!is_qsa_layer(g, l) && host_only) {
             ++gi;
         } else if (!is_qsa_layer(g, l)) {
-            float* full = S0.gdn_state + (size_t) (gi - S0.gdn_ord0) * gfull;
+            float* full = STRATA_GDN_FLAT(S0) + (size_t) (gi - S0.gdn_ord0) * gfull;
             for (int r = 0; r < R; ++r) {
                 const uint64_t hv = hvr[r];
-                float* half = tp_ss[r]->gdn_state + (size_t) gi * ghalfr[r];
+                float* half = STRATA_GDN_FLAT(*tp_ss[r]) + (size_t) gi * ghalfr[r];
                 // the recurrence [S][HV][S]: this card's v-head ranges (v_heads), in local order
                 uint64_t lh = 0;
                 for (const Range& vr : v_heads(g, r, R)) {
@@ -931,7 +964,11 @@ bool tp_state_move(const ModelGeometry& g, const ModelGeometry* tg, SessionState
                 if (skip_pool && !host_only && (to_tp || r == 0)) {
                     const int rd = to_tp ? tp_dev[r] : d0;
                     const OnDevice on(rd);
-                    strata::kernels::kv_stream_reset(to_tp ? H.map : F.map, nullptr);
+                    cudaStream_t rs = nullptr;
+#if __has_include("strata/core/geometry_selected.hpp")
+                    rs = half_stream(rd);   // the stream finish() waits for
+#endif
+                    strata::kernels::kv_stream_reset(to_tp ? H.map : F.map, rs);
                     if (cudaPeekAtLastError() != cudaSuccess) { err = "tp: the K/V map reset failed"; return false; }
                     if (rd >= 0 && rd < 64) stg.used[rd] = true;
                 }
@@ -1019,6 +1056,7 @@ bool tp_state_move(const ModelGeometry& g, const ModelGeometry* tg, SessionState
                 if (host_only) continue;
                 // the indexer: replicated (both cards select identically)
                 const uint64_t ID = (uint64_t) g.idx_key_dim, TS = (uint64_t) (sf.idx_block - 1) * ID;
+                flat_keys_only(F, "tp state copy"); flat_keys_only(H, "tp state copy");
                 const uint64_t prow = std::min<uint64_t>((uint64_t) F.idx_pooled_rows, (uint64_t) (cells / sf.idx_block) + 2);
                 auto flat = [&](const void* f, const void* h, uint64_t bytes) -> bool {
                     if (f == nullptr || h == nullptr || bytes == 0) return true;
@@ -1035,7 +1073,11 @@ bool tp_state_move(const ModelGeometry& g, const ModelGeometry* tg, SessionState
         }
     }
     // the PLE history and token window (stage 0's session holds layer 1), replicated
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (!host_only && t_state_layers.lo == 0) {
+#else
     if (!host_only) {
+#endif
         SessionState& S0 = *stage_ss[0];
         const uint64_t hb = (uint64_t) strata::kernels::NG_HIST * strata::kernels::NG_HC_DIM * 4;
         for (int r = 0; r < R; ++r) {

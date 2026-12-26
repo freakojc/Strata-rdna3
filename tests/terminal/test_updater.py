@@ -155,6 +155,28 @@ class UpdaterCase(unittest.TestCase):
         return [r for r in self.server.requests if r[1].endswith((".tar.gz", ".zip"))]
 
 
+class PruneEngines(UpdaterCase):
+    def test_only_older_builds_of_the_same_engine_go(self):
+        folder = self.components / "engine"
+        names = {}
+        for version, backend, variant in (("1.0", "cuda", "cuda13"), ("1.1", "cuda", "cuda13"), ("1.2", "cuda", "cuda13"),
+                                          ("1.0", "cuda", "cuda12"), ("1.0", "cpu", ""), ("0.9", "cuda", "broken")):
+            name = f"{version}-{PLATFORM}-{backend}" + (f"-{variant}" if variant else "")
+            (folder / name).mkdir(parents=True)
+            names[name] = mock.Mock(platform=PLATFORM, backend=backend, variant=variant)
+        broken = f"0.8-{PLATFORM}-cuda-cuda13"
+        (folder / broken).mkdir()
+
+        def manifest(entry):
+            if entry.name == broken:
+                raise ec.ComponentProblem("no manifest")
+            return names[entry.name]
+        like = names[f"1.2-{PLATFORM}-cuda-cuda13"]
+        with mock.patch.object(updater.ec, "read_manifest", manifest):
+            removed = updater.prune_engines(self.components, {f"1.2-{PLATFORM}-cuda-cuda13", f"1.1-{PLATFORM}-cuda-cuda13"}, like)
+        self.assertEqual(sorted(removed), [broken, f"1.0-{PLATFORM}-cuda-cuda13"])
+
+
 class EngineUpdate(UpdaterCase):
     def test_check_reads_only_the_feed(self):
         self.install_current()
@@ -307,6 +329,20 @@ class EngineUpdate(UpdaterCase):
                 self.assertIn(label, out["results"][0]["error"])
                 self.assertEqual(self.resolved(), "0.1.45")
                 self.assertFalse((self.root / "ran.txt").exists())
+
+    def test_a_signed_package_with_a_file_its_manifest_does_not_list_is_refused(self):
+        self.install_current()
+        folder = fx.build_package(self.root / "extra", "0.1.46", key=self.key)
+        (folder / "libextra.so").write_bytes(b"loaded with the engine, covered by no signature")
+        from feed_tool import build_feed, pack_engine
+        (self.release / "engine").mkdir(parents=True)
+        pack_engine(folder, self.release / "engine")
+        build_feed(self.release, key=self.key, sequence=self.sequence + 1, engine_dir=self.release / "engine")
+        out = updater.run_update(self.ctx(), control=False)
+        self.assertEqual(out["exit_code"], 5, out)
+        self.assertIn("does not list (libextra.so)", out["results"][0]["error"])
+        self.assertEqual(self.resolved(), "0.1.45")
+        self.assertFalse((self.root / "ran.txt").exists())
 
     def test_a_downgrade_is_never_installed(self):
         self.install_current("0.1.45")
@@ -786,6 +822,34 @@ class AnotherCardFamilyNote(unittest.TestCase):
         self.assertIsNone(offered)
         self.assertEqual(report["status"], "none-for-this-pc")
         self.assertEqual(report["note"], "This build of Strata is for AMD RX 7000 cards. This computer has an AMD RX 9000 card (gfx1201). Ask for the RX 9000 build.")
+
+
+class DirectServer(unittest.TestCase):
+    """10-control 4: a server started by its run script is seen by the updater, whose test start loads a second model."""
+
+    def test_a_directly_started_server_counts_as_serving(self):
+        import subprocess
+        import sys as _sys
+        root = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as folder:
+            config = Path(folder, "run.json")
+            config.write_text(json.dumps({"exe": "/nonexistent/strata", "args": [], "tokenizer": folder}))
+            for name, text in (("vocab.json", '{"a": 0}'), ("merges.txt", "a a"), ("token_type.json", "[1]")):
+                Path(folder, name).write_text(text)
+            code = ("import sys; from serve import server\n"
+                    "def loaded(cfg): print('READY', flush=True); sys.stdin.readline(); raise SystemExit(0)\n"
+                    "server.with_component_engine = loaded\n"
+                    f"server.main(['--engine', 'strata', '--config', {str(config)!r}])\n")
+            env = {**os.environ, "STRATA_RUNTIME_DIR": str(Path(folder, "runtime")), "PYTHONPATH": str(root)}
+            with mock.patch.dict(os.environ, {"STRATA_RUNTIME_DIR": env["STRATA_RUNTIME_DIR"]}):
+                self.assertEqual(updater.serving_now(), [])
+                with subprocess.Popen([_sys.executable, "-c", code], cwd=root, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as p:
+                    for line in p.stdout:
+                        if line.strip() == "READY":
+                            break
+                    self.assertEqual([x["state"] for x in updater.serving_now()], ["serving"])
+                    p.communicate("\n")
+                self.assertEqual(updater.serving_now(), [])
 
 
 if __name__ == "__main__":

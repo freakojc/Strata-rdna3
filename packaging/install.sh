@@ -1,27 +1,30 @@
 #!/bin/sh
 # Strata Terminal: one-line installer for Linux and macOS.
 #
-#     curl -fsSL https://github.com/Niko1221/Strata/releases/latest/download/install.sh | sh
+#     curl -fsSL <feed>/install.sh | sh
 #
 # What it does, in order (and nothing else):
 #   1. finds out which computer this is (system, processor, graphics card) so it can fetch the right archive;
 #   2. downloads the Terminal archive named in the release folder's install-manifest.txt and checks its SHA-256 against it;
 #   3. unpacks it into  ${XDG_DATA_HOME:-~/.local/share}/strata/terminal/<version>  (no administrator rights, nothing outside your home);
-#   4. checks the release's signed feed with the Terminal it just unpacked (`strata update --check`); if that check fails, it removes
-#      what it unpacked and stops;
+#   4. has the Terminal it just unpacked check the folder's signed update feed (`strata update --check`); if that fails, it removes what it
+#      unpacked and stops. This says that later engines and updates from the folder can be verified. It does NOT verify the Terminal: that is
+#      the program doing the check, and step 2's manifest is not signed. Whoever controls the folder controls what is installed here;
 #   5. puts a `strata` link in ~/.local/bin and prints:  Installed. Run: strata launch
 #
 # The engine (the part that talks to your graphics card) and the model are NOT part of this: `strata launch` fetches the engine for
 # your card the first time you choose a model, from the same release folder, signed.
 #
-# <feed> is where the release folder is hosted: GitHub Releases of Niko1221/Strata (the "latest" release's files), built in as the default.
-# Set STRATA_FEED to another folder (a URL) to use that instead, for example a local test feed:  STRATA_FEED=http://127.0.0.1:8099 sh install.sh
+# <feed> is where the release folder is hosted. This project publishes no release files (strata_control/release_source.json), so none is built
+# in; a release or a local test feed (make_local_feed.py) writes its own address into RELEASE_FOLDER below.
+# Set STRATA_FEED to a folder (a URL) to use that, for example a local test feed:  STRATA_FEED=http://127.0.0.1:8099 sh install.sh
 #
 # Settings (all optional): STRATA_FEED, STRATA_DATA_DIR (default ~/.local/share/strata), STRATA_BIN_DIR (default ~/.local/bin),
 # STRATA_INSTALL_TEST_TRUST=1 (a test feed: also fetch <feed>/test-trust.json and trust only that key for the check in step 4).
 set -eu
 
-FEED="${STRATA_FEED:-https://github.com/Niko1221/Strata/releases/latest/download}"
+RELEASE_FOLDER=''
+FEED="${STRATA_FEED:-$RELEASE_FOLDER}"
 FEED="${FEED%/}"
 DATA_DIR="${STRATA_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/strata}"
 BIN_DIR="${STRATA_BIN_DIR:-$HOME/.local/bin}"
@@ -29,7 +32,7 @@ BIN_DIR="${STRATA_BIN_DIR:-$HOME/.local/bin}"
 say() { printf '%s\n' "$*"; }
 die() { printf 'strata installer: %s\n' "$*" >&2; exit 1; }
 
-[ -n "$FEED" ] || die "this installer does not know where the Strata release folder is. Set STRATA_FEED to its address and run it again, for example: STRATA_FEED=https://example.org/strata sh install.sh"
+[ -n "$FEED" ] || die "this project publishes no release files, so there is nothing to install from here. Get the source instead: https://github.com/nicejunjie/Strata-rdna3 (git clone, then ./setup.sh). To install from another release folder, set STRATA_FEED to its address, for example: STRATA_FEED=https://example.org/strata sh install.sh"
 
 # ---- tools
 if command -v curl >/dev/null 2>&1; then
@@ -53,9 +56,9 @@ os=$(uname -s); arch=$(uname -m)
 case "$os-$arch" in
   Linux-x86_64|Linux-amd64) platform=linux-x86_64 ;;
   Darwin-arm64|Darwin-aarch64) platform=macos-arm64 ;;
-  Linux-aarch64|Linux-arm64) die "this computer ($os $arch) has an ARM processor. Strata needs an NVIDIA or AMD graphics card and has no engine for ARM Linux, so it could not run a model here. Use a Linux PC with an Intel or AMD processor (x86_64) and one of those cards." ;;
+  Linux-aarch64|Linux-arm64) die "this computer ($os $arch) has an ARM processor. Strata needs an AMD graphics card and has no engine for ARM Linux, so it could not run a model here. Use a Linux PC with an Intel or AMD processor (x86_64) and one of those cards." ;;
   Darwin-x86_64) die "this Mac has an Intel processor. Strata for Mac needs Apple silicon (M1 or newer), so it could not run a model here." ;;
-  *) die "this computer ($os $arch) has no Strata Terminal. Supported: Linux x86_64 with an NVIDIA or AMD card, macOS on Apple silicon (Windows: use install.ps1)." ;;
+  *) die "this computer ($os $arch) has no Strata Terminal. Supported: Linux x86_64 with an AMD card, macOS on Apple silicon (Windows: use install.ps1)." ;;
 esac
 gpu=""
 if command -v nvidia-smi >/dev/null 2>&1; then
@@ -80,12 +83,14 @@ line=$(awk -v p="$platform" '$1 == p { print; exit }' "$work/manifest.txt")
 [ -n "$line" ] || die "this release has no Terminal for $platform."
 set -- $line
 version=$2; rel=$3; want=$4
+# the version names a folder that is emptied below, and the manifest is not signed: nothing but a plain name gets there
+case "$version" in ""|.*|*[!0-9A-Za-z._+-]*) die "the release's manifest is damaged (version \"$version\"). Nothing was installed." ;; esac
 say "  Terminal $version ($(( ${5:-0} / 1048576 )) MB)"
 say "Downloading…"
 fetch "$FEED/$rel" "$work/terminal.tar.gz" || die "the download failed. Check your internet connection and run this again; nothing was installed."
 got=$(sha "$work/terminal.tar.gz")
 [ "$got" = "$want" ] || die "the download does not match the release's checksum (got $got, wanted $want). It was not installed; try again, and if it repeats the release folder is damaged."
-say "  Checksum ok."
+say "  Checksum ok: the download is the one this folder names."
 
 # ---- 3. unpack
 dest="$DATA_DIR/terminal/$version"
@@ -106,13 +111,14 @@ if [ "${STRATA_INSTALL_TEST_TRUST:-}" = 1 ]; then
   fetch "$FEED/test-trust.json" "$work/test-trust.json" || { rm -rf "$dest.incoming"; die "the test feed has no test-trust.json"; }
   STRATA_UPDATE_TRUSTED_KEYS="$work/test-trust.json"; export STRATA_UPDATE_TRUSTED_KEYS
 fi
-say "Checking the release's signature…"
+say "Checking the folder's signed update feed with the Terminal just unpacked…"
 if ! "$dest.incoming/bin/strata" update --check --no-engine --feed "$FEED" >"$work/check.txt" 2>&1; then
   sed -e 's/^/    /' "$work/check.txt" >&2
   rm -rf "$dest.incoming"
   die "the release folder's signed feed could not be verified, so nothing was installed. The reason is printed above; if it names a newer feed already accepted here, use the newest release folder, or follow the step it gives. If you trust this source and see no such reason, ask its owner to publish a signed feed."
 fi
-say "  Signature ok."
+say "  Update feed ok: signed with a key this Terminal knows, so it can verify the engine and later updates."
+say "  The Terminal itself was checked only against this folder's own checksum, which is not signed: trust it as far as you trust $FEED"
 
 # ---- 5. in place
 rm -rf "$dest"

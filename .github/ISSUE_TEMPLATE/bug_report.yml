@@ -5,9 +5,9 @@ labels: ["bug"]
 body:
   - type: markdown
     value: |
-      Thanks for the report. Please read [CONTRIBUTING.md](https://github.com/Niko1221/Strata/blob/main/CONTRIBUTING.md) first.
+      Thanks for the report. Please read [CONTRIBUTING.md](https://github.com/nicejunjie/Strata-rdna3/blob/main/CONTRIBUTING.md) first.
 
-      Search the [open and closed issues](https://github.com/Niko1221/Strata/issues?q=is%3Aissue) first: this may already be tracked, and new evidence belongs in that thread.
+      Search the [open and closed issues](https://github.com/nicejunjie/Strata-rdna3/issues?q=is%3Aissue) first: this may already be tracked, and new evidence belongs in that thread.
 
       Write only what you saw. Do not guess at steps, errors, hardware or severity.
 
@@ -90,12 +90,14 @@ body:
     attributes:
       label: Logs
       description: |
+        Best: one file. Start Strata with `--debug` (or `STRATA_DEBUG=1` in front of the run script), make the problem happen again, stop Strata, and drag in the `strata-debug-….txt` it names. It holds your settings, your computer's facts and the engine's messages, and no prompts, answers or keys. Speed problem: a normal `--debug` run is right, not `--debug=2`.
+        Cannot repeat it? `python3 rdna3/doctor.py --report --config strata-<model>.json --log strata-<model>.log` makes a file from the old log.
         The app: Settings > Engine > Diagnostics > View logs > Save logs, then drag the file in. The Terminal: paste the output of `strata doctor`. From source: drag in `strata-<model>.log` from your Strata folder.
-        Remove API keys, passwords and private text first.
+        Look through the file first, and remove API keys, passwords and private text if you find any.
     validations:
       required: false
   - type: markdown
     value: |
       A couple of extras that help a lot:
 
-      - Check the [troubleshooting page](https://github.com/Niko1221/Strata/blob/main/docs/TROUBLESHOOTING.md) first, many reports are already solved there.
+      - Check the [troubleshooting page](https://github.com/nicejunjie/Strata-rdna3/blob/main/docs/TROUBLESHOOTING.md) first, many reports are already solved there.

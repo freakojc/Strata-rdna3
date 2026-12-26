@@ -34,7 +34,7 @@ struct QsaAttnPools {
 
 /// Batch windows: every query's own K/V pools - query z reads p[z] (z < n).  n = 0: the call's one `pools`.
 #if __has_include("strata/core/geometry_selected.hpp")
-inline constexpr int kAttnRowsMax = 16;   // [claude 12-16] C4: 9..16-row windows in one attention launch (grid.z = rows)
+inline constexpr int kAttnRowsMax = 32;   // [claude 12-16] C4: 9..16-row windows in one attention launch (grid.z = rows); [claude 12-24] 32: 16 streams with a draft each (was 4 launches of 8 rows through the slots path)
 #else
 inline constexpr int kAttnRowsMax = 8;
 #endif
@@ -89,7 +89,15 @@ void qsa_decode_attn_merge_only(const int32_t* steps, int64_t cap, const QsaShap
                                 float* attn, int64_t n_q, int v2, void* stream);
 /// qsa_decode_attn_batch for up to kAttnRowsMax queries of DIFFERENT sequences (batch slots), query z attending
 /// over rows.p[z] - one launch instead of one per query, the same per-query arithmetic (bit-identical outputs).
+#if __has_include("strata/core/geometry_selected.hpp")
+/// [claude 12-24] with q_full, gated and y_q81: the merge applies the output gate and the q8_1 quantization too (qsa_decode_attn_batch_gq's merge, the same
+/// bytes as q4_gate_quantize_q8_1 on its result); returns true then
+bool qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, const int32_t* ids, const int32_t* steps,
+                                int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream,
+                                const float* q_full = nullptr, float* gated = nullptr, void* y_q81 = nullptr);
+#else
 void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, const int32_t* ids, const int32_t* steps,
                                 int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream);
+#endif
 
 }  // namespace strata::kernels

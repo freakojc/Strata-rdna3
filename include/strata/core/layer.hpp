@@ -40,12 +40,18 @@
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/ple.hpp"
 
+#include <stdexcept>
 #include <cstdio>
 #include <functional>
+#if __has_include("strata/core/geometry_selected.hpp")
+#include <memory>
+#include <utility>
+#endif
 
 #include "strata/core/vmm.hpp"
 #include <cstdlib>
 #include <cstdint>
+#include <vector>
 #include <string>
 
 namespace strata::core {
@@ -245,6 +251,11 @@ struct QsaState {
     /// The elastic K/V (qsa_set_kv_elastic): this state's pools are in a VMM range mapped only as far as the
     /// context needs - its index in layer.cpp's registry; -1: carved from the arena as before.
     int32_t kv_elastic = -1;
+#if __has_include("strata/core/geometry_selected.hpp")
+    /// [claude 12-22] SHARED POOL: the K/V arrays above are a card's pool that several states use (KvSharedPool); this state's cells are
+    /// where `kv_pages` (host, n_pages entries: logical page -> physical page, the device table's copy) says.  null: the state's own cells, in order
+    const int32_t* kv_pages = nullptr;
+#endif
     strata::kernels::KvHostPools host;
     strata::kernels::KvStreamMap map;
     int64_t idx_pooled_rows = 0;     ///< rows of `idx_pooled` (a ring, which has no indexer, keeps 2)
@@ -283,6 +294,15 @@ struct QsaState {
     int32_t* host_step = nullptr;    ///< (kStepCount + 1,) pinned; final element is attention status
     int32_t* host_pos = nullptr;     ///< (n_head,) pinned
 };
+/// [claude 12-24] code that reads or writes block keys in order (row = block) calls this first: a state of the shared K/V pool finds them through its
+/// page table, and row `block` there is another stream's.  Ends the call instead of touching it.
+inline void flat_keys_only(const QsaState& st, const char* where) {
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (st.kv_pages != nullptr) throw std::logic_error(std::string(where) + ": block keys in order asked of a state of the shared K/V pool");
+#else
+    (void) st; (void) where;
+#endif
+}
 
 /// Plan v0.3 P7: the RoPE cos/sin table (max_cells x n_rot/2 x 2 floats, 64 MiB at 262K) is identical in every
 /// QSA layer. `with_rope = false` sizes a state that borrows it; `share_rope` points `st` at another state's table
@@ -298,6 +318,54 @@ void qsa_set_kv_resident(int64_t cells);
 /// chunks the expert cache gives up) and `qsa_kv_elastic_shrink` hands them back.  The addresses never move, so the
 /// captured graphs stay valid.  Set before sizing and initializing the session and the drafter.
 void qsa_set_kv_elastic(bool enabled, int64_t init_cells);
+#if __has_include("strata/core/geometry_selected.hpp")
+/// [claude 12-22] SHARED K/V POOL (docs/MULTISTREAM-DESIGN.md 3.3, first version): one allocation a card holds, per QSA layer, the K/V of `pages`
+/// physical pages; states made while it is bound own none.  Page tables start on physical page 0.. of the sink run (KvRunLedger::kRunCells cells that
+/// no stream owns), so a pad row at an unmapped cell reads and writes memory that exists and nobody's.  INT8 K/V only.
+struct KvSharedPool {
+    std::shared_ptr<VmmRange> range;   ///< addresses for `max_pages`, memory for the first `pages` of every array
+    uint64_t bytes = 0;                ///< memory mapped
+    int64_t pages = 0, max_pages = 0;
+    std::vector<std::pair<uint64_t, uint64_t>> arrays;   ///< (offset, bytes a page) of each array
+    struct Layer { int8_t* k_q; int8_t* v_q; uint16_t* k_scale; uint16_t* v_scale; float* key; };   ///< key: a page's block key (idx_dim floats)
+    std::vector<Layer> layers;
+    std::shared_ptr<VmmRange> tail;          ///< [claude 12-24] the pool's last pages a second time, as one stretch of addresses (kv_shared_tail)
+    uint64_t tail_bytes = 0;
+    std::vector<int64_t> tail_from;          ///< whoever uses the first c + 1 chunks of `tail` must hold every page from tail_from[c] on
+    int64_t lane_page = 0, lane_pages = 0;   ///< [claude 12-23] physical pages [lane_page, + lane_pages) of the K and V arrays ARE the solo session's first cells
+};
+/// Bytes of one physical cell over `n_layers` layers.
+uint64_t kv_shared_cell_bytes(const ModelGeometry& g, int64_t n_layers);
+bool kv_shared_usable();
+/// On the current device: addresses for `max_pages`, memory for the first `pages` (`poison`: filled with 0x5a (tests), else zeros).  false: no memory.
+/// [claude 12-23] THE LANE (docs/MULTISTREAM-SOLO-POOL.md): `lane` = the solo session's elastic states, one a layer: their first `lane_cells` cells of K and V
+/// (not the scales) are mapped into the pool too, once, here; page p of the solo session is then physical page lane_page + p.  Every array and layer is
+/// written through one mapping and read through the other before this returns true.
+bool kv_shared_open(const ModelGeometry& g, int64_t n_layers, int64_t max_pages, int64_t pages, bool poison, KvSharedPool& pool,
+                    const QsaState* lane = nullptr, int64_t lane_cells = 0);
+/// The most pages (<= max_pages, a multiple of `unit`) the pool can hold when it may take `room` more bytes; start-up only.
+int64_t kv_shared_pages_in(const KvSharedPool& pool, uint64_t room, int64_t unit);
+/// Memory for the first `pages` pages; what was there stays.  false: out of memory (the pool keeps the pages it had).
+bool kv_shared_extend(KvSharedPool& pool, int64_t pages, bool poison);
+void kv_shared_close(KvSharedPool& pool);
+/// [claude 12-24] Once, after the last extend: the whole chunks that hold only pages from `first_page` on, of every array, mapped a second time one after the
+/// other, the pool's last pages first: plain memory at tail->base(), `tail_bytes` long, for whoever holds the pages under it (a prompt read's buffers).
+/// false: nothing mapped.
+bool kv_shared_tail(KvSharedPool& pool, int64_t first_page);
+/// The first page that must be held (with all behind it) to use `bytes` of the tail; -1: the tail is shorter.
+int64_t kv_shared_tail_page(const KvSharedPool& pool, uint64_t bytes);
+/// The states initialised from now on take their K/V from `pool` (layer by layer) and `table` as their page table's host copy; null: their own again.
+void kv_shared_bind(const KvSharedPool* pool, const int32_t* table, int64_t sink_pages);
+/// The device tables' pages [p0, p1) of one state from its host table (on the state's device).
+bool kv_shared_upload(const QsaState& st, int64_t p0, int64_t p1);
+/// [claude 12-23] Bytes of one run of `unit` pages over all layers (its image in host RAM).
+uint64_t kv_shared_run_bytes(const KvSharedPool& pool, int64_t unit);
+/// Queues on the current device's default stream: `n` runs (physical numbers, in units of `unit` pages) out of the pool into the host images `at`
+/// (pinned), or back (`out` false), by way of `stage` (device memory for n images).  The caller synchronizes the device.  false: a copy failed.
+bool kv_shared_move(const KvSharedPool& pool, int64_t unit, const int32_t* runs, uint8_t* const* at, int n, uint8_t* stage, bool out);
+/// [claude 12-25] The same, within the pool: `n` runs `from` to the runs `to` (none of them among `from`), by way of `stage`; no host memory.
+bool kv_shared_shift(const KvSharedPool& pool, int64_t unit, const int32_t* from, const int32_t* to, int n, uint8_t* stage);
+#endif
 bool qsa_kv_elastic();
 #if __has_include("strata/core/geometry_selected.hpp")
 /// [claude] q4ctx: the cells an elastic K/V starts with (0: not elastic) - the prompt path sizes its selection scores for them
@@ -377,12 +445,12 @@ bool qsa_stream_prepare(const QsaState& st, const ModelGeometry& g, std::string&
 /// pool); `copy` false: the session is being dropped - nothing is copied, nothing starts resident.
 bool qsa_stream_begin(QsaState& st, const ModelGeometry& g, int64_t resident_pages, std::string& err,
                       const strata::kernels::KvHostPools* host_from = nullptr, bool copy = true);
-void qsa_stream_end(QsaState& st);
+[[nodiscard]] bool qsa_stream_end(QsaState& st);   // false: a card error, nothing changed
 bool qsa_stream_restore(QsaState& st, const ModelGeometry& g, int64_t cells);
 #endif
 int64_t qsa_kv_resident();
-/// The fewest resident cells a streamed layer may have: one verify window's selections (8 queries x 2,051 cells
-/// in whole blocks) must fit at once, with room to spare.
+/// The fewest resident cells a streamed layer may have: the selections of one conversation's rows in a verify window (8 queries x
+/// 2,051 cells in whole blocks, 16 in a geometry build) must fit at once.
 int64_t qsa_kv_resident_min();
 /// Pinned host bytes the streamed states hold (their host copies).
 uint64_t qsa_kv_host_bytes();
@@ -410,11 +478,12 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                         const QsaState* host_owner = nullptr);
 /// KV streaming: the pools a reader sees (the VRAM slots) and, when streamed, make the selection's blocks resident.
 strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st);
-void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* ids, const int32_t* steps, int64_t n_q,
+/// false (nothing launched): more rows than the layer's slots are sure to hold (kv_slots_for_rows).
+bool qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* ids, const int32_t* steps, int64_t n_q,
                     int64_t cap, void* stream);
 #if __has_include("strata/core/geometry_selected.hpp")
 /// [claude 12-17] streamed batch slots: n (<= kKvResolveMaxMaps) distinct streamed states resolved in one launch, state i for
-/// queries [q0[i], q0[i] + nq[i]) of ids/steps.  false (nothing launched): a state not streamed, mixed formats, too many.
+/// queries [q0[i], q0[i] + nq[i]) of ids/steps.  false (nothing launched): a state not streamed, mixed formats, too many states or rows.
 bool qsa_kv_resolve_rows(const QsaState* const* sts, const int* q0, const int* nq, int n, const ModelGeometry& g,
                          const int32_t* ids, const int32_t* steps, int64_t cap, void* stream);
 #endif

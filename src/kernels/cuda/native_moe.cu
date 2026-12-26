@@ -55,7 +55,7 @@ __global__ void combine(const float* __restrict__ parts, const float* __restrict
     for (int expert = 1; expert < k; ++expert) {
         float p = parts[int64_t(expert) * n_embd + col];
         if (ZADD) p = 0.0f + p;
-        sum += p * weights[expert];
+        sum = fmaf(p, weights[expert], sum);   // as combine_k10_vec4: never left to contraction
     }
     if constexpr (GATED) {
         // contraction off in this block only: the product is rounded on its own (scale_rows' store), then added
@@ -230,7 +230,7 @@ __global__ void combine_rows(const float* __restrict__ parts, const int32_t* __r
     for (int expert = 1; expert < k; ++expert) {
         float p = ((mask >> expert) & 1) ? parts[int64_t(expert) * n_embd + col] : 0.0f;
         if (ZADD) p = 0.0f + p;
-        sum += p * weights[expert];
+        sum = fmaf(p, weights[expert], sum);   // as combine_k10_vec4: never left to contraction
     }
     if constexpr (GATED) {
 #pragma clang fp contract(off)
@@ -424,7 +424,7 @@ __global__ void combine_xchg(const float* __restrict__ parts, const float* __res
         for (int expert = 1; expert < k; ++expert) {
             float p = parts[int64_t(expert) * n_embd + col];
             if (ZADD) p = 0.0f + p;
-            sum += p * weights[expert];
+            sum = fmaf(p, weights[expert], sum);   // as combine_k10_vec4: never left to contraction
         }
         if constexpr (GATED) {
 #pragma clang fp contract(off)
@@ -490,7 +490,7 @@ __global__ void combine_rows_xchg(const float* __restrict__ parts, const int32_t
         for (int expert = 1; expert < k; ++expert) {
             float p = ((mask >> expert) & 1) ? parts[int64_t(expert) * n_embd + col] : 0.0f;
             if (ZADD) p = 0.0f + p;
-            sum += p * weights[expert];
+            sum = fmaf(p, weights[expert], sum);   // as combine_k10_vec4: never left to contraction
         }
         if constexpr (GATED) {
 #pragma clang fp contract(off)
@@ -501,9 +501,11 @@ __global__ void combine_rows_xchg(const float* __restrict__ parts, const int32_t
             if (shared) sum += shared[col];
         }
         tx.peer_inbox[tk * n_embd + col] = sum;
+        if (tx.mode == 1) output[col] = sum;   // [claude 12-24] the next kernel receives (gr_receive_attach)
         mine = sum;
     }
     tp_fused_wait_all(tx);
+    if (tx.mode == 1) return;
     tp_race_delay(tx.epoch_d, tx.rank);
     if (col < n_embd) output[col] = tp_add(mine, tx.my_inbox[tk * n_embd + col], tx.rank);
     if (tx.trace && blockIdx.x == 0 && blockIdx.y == 0) { __syncthreads(); if (threadIdx.x == 0) tx.trace[tx.k * 4 + 3] = tp_now_ns(); }
@@ -512,7 +514,7 @@ __global__ void combine_rows_xchg(const float* __restrict__ parts, const int32_t
 }  // namespace
 int native_moe_combine_rows_xchg(const float* parts, const int32_t* dst, const int32_t* count, const float* weights,
                                  const float* shared, const float* shared_gate, float* output, int64_t n_embd, int64_t k,
-                                 int n_tok, const TpXArgs& tx, void* stream, bool count_only) {
+                                 int n_tok, const TpXArgs& tx, void* stream, bool count_only, bool zadd) {
     if (n_embd <= 0 || k < 1 || k > 15 || n_tok < 1 || !dst || !count || (shared_gate && !shared) || (n_embd & 3) != 0 ||
         ((uintptr_t) output & 15u) != 0)
         throw std::invalid_argument("native MoE combine (rows, TP exchange) requires a width of 4s, 1..15 experts, tokens, the rows");
@@ -521,7 +523,8 @@ int native_moe_combine_rows_xchg(const float* parts, const int32_t* dst, const i
     const dim3 grid(unsigned((n_embd + 255) / 256), (unsigned) n_tok);
     if (count_only) return (int) (grid.x * grid.y);
     cudaStream_t st = static_cast<cudaStream_t>(stream);
-    if (shared_gate) combine_rows_xchg<true, true><<<grid, 256, 0, st>>>(parts, dst, count, weights, shared, output, n_embd, int(k), shared_gate, tx);
+    if (shared_gate && !zadd) combine_rows_xchg<false, true><<<grid, 256, 0, st>>>(parts, dst, count, weights, shared, output, n_embd, int(k), shared_gate, tx);
+    else if (shared_gate) combine_rows_xchg<true, true><<<grid, 256, 0, st>>>(parts, dst, count, weights, shared, output, n_embd, int(k), shared_gate, tx);
     else combine_rows_xchg<false, false><<<grid, 256, 0, st>>>(parts, dst, count, weights, shared, output, n_embd, int(k), nullptr, tx);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));

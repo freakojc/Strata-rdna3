@@ -8,10 +8,10 @@ error messages, with the older engine fixes, is in the [details](DETAILS.md#trou
 **A warning says Strata "couldn't find an engine for this computer".**
 The engine is the part that talks to your graphics card. Strata only warns and still downloads the
 model, and the model files stay on your computer, but the model may not run until the right engine is installed. The usual
-reasons are that no engine is installed yet and the update source has none for your card, that the engine found is for
+reasons are that no engine is installed yet (on Linux `./setup.sh` compiles one; Strata-rdna3 publishes no ready-made ones), that the engine found is for
 another make of card, or that the graphics driver is too old. In the app, open Settings, then Engine. In the Terminal, the
-message names the next step: run `strata update` and start again. If your computer has no NVIDIA or AMD graphics card
-(only an Intel UHD or Iris chip, an AMD processor graphics chip, a virtual machine, or Windows on ARM), Strata says so and
+message names the next step. If your computer has no AMD graphics card
+(only an NVIDIA card, which [the original Strata project](https://github.com/Niko1221/Strata) supports, or only an Intel UHD or Iris chip, an AMD processor graphics chip, a virtual machine, or Windows on ARM), Strata says so and
 there is nothing to install: it needs a computer that has one. The model files stay where they are.
 
 **"This model needs a newer engine." (the app), or a button called Update engine.**
@@ -49,6 +49,43 @@ steps and the end of each model's server log. In the Terminal, send the output o
 crashes or will not open, run the AppImage with `--save-logs` in a terminal instead; it writes the crash log and the other
 logs to one file in Downloads. If the Windows app closes right after you start it, it shows a message with the reason and writes
 `desktop-crash-<date>.log` in `%LOCALAPPDATA%\Strata\logs`; Save logs includes it, and so can you, by hand. Look through a log before you send it, and never send an API key.
+
+**One file for a bug report: `--debug`.**
+If you start Strata from a terminal, add `--debug`, make the problem happen again, stop Strata, and attach the one file it names:
+
+| How you start Strata | What to type |
+|---|---|
+| Terminal | `strata serve ... --debug` |
+| The RDNA3 launcher | `python3 rdna3/run.py ... --debug` |
+| `run-<model>.sh` (Linux) | `STRATA_DEBUG=1 ./run-<model>.sh` |
+| `run-<model>.bat` (Windows) | `set STRATA_DEBUG=1`, then the `.bat` file in the same window |
+| The server by hand | `python3 serve/server.py ... --debug` |
+| Only the engine | `strata ... --debug` (Linux; on Windows add `2> engine.txt` and attach that) |
+
+The file is called `strata-debug-<date>-<time>.txt`. Strata says where it is when it starts and when it stops: next to the
+engine's log if there is one, else in the folder you started it from. It is written as Strata runs, so it is also there after
+a crash, a hang, or when you had to end the program.
+
+*What is in it:* the Strata version and how it was built, the options and switches, your system, memory and graphics cards, the
+model's file names and sizes, the engine's messages, how long each request took and how it ended, and what was going on when
+something failed. *What is not:* what you wrote, what the model answered, API keys, your user name, your computer's name, your
+home folder's path, network addresses and serial numbers. Please look through it anyway before you attach it.
+
+Good to know:
+
+- Answers are the same with and without it, and it is made to cost less than 1 % of speed. Leave it off when you do not need it.
+- `--debug=2` also times every step. It makes the engine slower, so use it only when we ask for it, and do not measure speed with it.
+- The file stays below about 4 MB. In a very long run the middle is left out; the start and the latest lines stay.
+- If the engine crashed or the computer froze and the file says that the kernel log cannot be read, please add the output of
+  `sudo dmesg | grep -iE 'amdgpu|kfd|segfault|killed process' | tail -80`.
+- `STRATA_DEBUG_FILE=/some/file.txt` chooses another place. `STRATA_DEBUG_TEXT=1` prints prompts and answers in the server
+  window, for your own debugging; that text never goes into the file.
+
+**The problem is already over, and I did not use `--debug`.**
+Make the file from the log you have:
+`python3 rdna3/doctor.py --report --config strata-<model>.json --log strata-<model>.log`. It adds the facts about your
+computer, checks the usual causes of a slow setup, and keeps only the lines of the log that Strata wrote. It needs no
+graphics card and starts nothing. Without a log, leave `--log` out.
 
 ## While installing or starting
 
@@ -88,9 +125,8 @@ can freeze or slow to a few tokens a second with a very small reserve.
 **It stopped while downloading or installing.**
 Run `START-HERE.bat` (Linux: `./setup.sh`) again. It continues where it stopped.
 
-**It says the NVIDIA driver is too old.**
-Update it (NVIDIA App or [nvidia.com/drivers](https://www.nvidia.com/drivers)), restart the PC, and run
-`START-HERE.bat` again.
+**It says NVIDIA cards are not supported.**
+Strata-rdna3 is for AMD Radeon cards. [The original Strata project](https://github.com/Niko1221/Strata) supports NVIDIA cards.
 
 **It says port 8080 is already in use.**
 Strata is already running. Look for its window. Or another program uses the port: `START-HERE.bat --port 8081`.
@@ -140,7 +176,7 @@ for `MADV_HUGEPAGE` on top (a fragmented machine spent minutes compacting memory
 that request on any setting.
 
 **Setup says the engine does not match GitHub's checksum.**
-Setup checks the downloaded ready-made engine against the SHA-256 GitHub publishes. On a mismatch the file is corrupt or was changed on the way, so setup deletes it and stops; run setup again to download it afresh. If GitHub gives no checksum (offline, rate limited, your own mirror), setup warns and installs anyway. `STRATA_SKIP_SHA256=1` skips the check, only if you insist.
+This is about an engine you named by address (`--prebuilt URL`): setup downloads none by itself. It checks the file against the SHA-256 GitHub publishes. On a mismatch the file is corrupt or was changed on the way, so setup deletes it and stops; run setup again to download it afresh. If GitHub gives no checksum (offline, rate limited, another mirror), setup stops too: run it again later. `STRATA_SKIP_SHA256=1` skips the check, only if you insist. An engine from a folder of your own (`--prebuilt FOLDER`) is installed with a warning.
 
 ## While it answers
 
@@ -273,7 +309,8 @@ R9700) in the `env` block of the server JSON, then a restart. Experimental, one 
 ## Still stuck?
 
 Look in the [full troubleshooting table](DETAILS.md#troubleshooting), or open an
-[issue](https://github.com/Niko1221/Strata/issues) and attach the log: in the app, the file Save logs writes (see
+[issue](https://github.com/nicejunjie/Strata-rdna3/issues) and attach one file: the one `--debug` writes (see
+[above](#the-desktop-app-and-the-terminal)). If you cannot start Strata from a terminal, attach the log: in the app, the file Save logs writes (see
 [above](#the-desktop-app-and-the-terminal)); in the Terminal, the output of `strata doctor`; with the installer,
 `strata-<model>.log` from the Strata folder. Say which one you use (app, Terminal or the installer), your Strata and
 engine versions and your card.

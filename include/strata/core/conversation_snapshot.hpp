@@ -5,6 +5,7 @@
 #include "strata/core/layer.hpp"
 #include "strata/core/session.hpp"
 
+#include <functional>
 #include <string>
 
 namespace strata::core {
@@ -29,8 +30,22 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& state,
 // The copies are complete on return; the residency refresh is queued on the legacy stream like the restore's.
 // `queued`: the copies are only queued on the private copy stream, the refresh is ordered after them on the device,
 // and the caller synchronizes the device before it reads or writes either state.
+// `from_page` (states of the shared K/V pool only): pages [0, from_page) are the same on both sides already and are not copied
 bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelGeometry& g,
-                          int64_t upto, bool include_index, std::string& error, bool queued = false);
+                          int64_t upto, bool include_index, std::string& error, bool queued = false,
+                          int64_t from_page = 0);
+#if __has_include("strata/core/geometry_selected.hpp")
+/// [claude 12-25] what conversation_kv_save calls on this thread after every piece it copied (16 MiB at most); empty: nothing.  It may not touch the
+/// state being saved or the conversation cache, and leaves the current device as it was
+extern thread_local std::function<void()> g_kv_save_between;
+/// Test: how many of the pages [0, pages) differ between the two states (every pool, byte for byte); -1: could not compare
+int64_t conversation_kv_differ(const QsaState& from, const QsaState& to, const ModelGeometry& g, int64_t upto, int64_t pages);
+#endif
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude 12-23] the indexer's keys of the first `upto` tokens alone: for two sessions of one shared K/V pool, where the cells change hands by their
+// runs.  Queued: the caller synchronizes the device before and after.
+bool conversation_index_copy(const QsaState& from, const QsaState& to, const ModelGeometry& g, int64_t upto, std::string& error);
+#endif
 // The first `upto` tokens of an image captured at `captured` tokens: the leading bytes of each buffer (cells come
 // first in the identity layout, as conversation_kv_save takes them), the image untouched.  Cells and indexer rows
 // past `upto` in the restored pages hold the image's later tokens until a request writes them, as after a whole
@@ -88,6 +103,37 @@ enum class CkptRelease { late_join_done, decode_start, request_end };
 void conversation_checkpoint_release_held(CkptRelease point = CkptRelease::request_end, bool no_late_left = true);
 bool conversation_checkpoint_restore(const ConversationCheckpoint& checkpoint, SessionState& session,
                                      const ModelGeometry& g, std::string& error);
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude 12-24] the model layers [lo, hi) a state copy on this thread moves (tp_state_move, conversation_checkpoint_copy);
+// every layer unless a stage hands over its own half.  Set through StateLayersScope.
+struct StateLayers { int64_t lo = 0, hi = INT64_MAX; };
+inline thread_local StateLayers t_state_layers;
+struct StateLayersScope {
+    StateLayers was = t_state_layers;
+    StateLayersScope(int64_t lo, int64_t hi) { t_state_layers = {lo, hi}; }
+    ~StateLayersScope() { t_state_layers = was; }
+    StateLayersScope(const StateLayersScope&) = delete;
+    StateLayersScope& operator=(const StateLayersScope&) = delete;
+};
+// the same range in a session's own rows: GDN [g0, g1), QSA [q0, q1); `first`: it has layer 0 (the PLE history goes with it)
+struct StateOrds { bool part = false, first = true; int64_t g0 = 0, g1 = 0, q0 = 0, q1 = 0; };
+inline StateOrds state_ords(const SessionState& ss, const ModelGeometry& g) {
+    StateOrds o;
+    o.part = t_state_layers.lo > 0 || t_state_layers.hi < g.n_layers;
+    o.first = t_state_layers.lo == 0;
+    int64_t gi = 0, qi = 0;
+    for (int64_t l = 0; l < g.n_layers; ++l) {
+        const bool q = is_qsa_layer(g, l);
+        (q ? qi : gi) += 1;
+        if (l < t_state_layers.lo) (q ? o.q0 : o.g0) += 1;
+        if (l < t_state_layers.hi) (q ? o.q1 : o.g1) += 1;
+    }
+    const auto own = [](int64_t v, int64_t ord0, int64_t n) { v -= ord0; return v < 0 ? (int64_t) 0 : v > n ? n : v; };
+    o.g0 = own(o.g0, ss.gdn_ord0, ss.gdn_alloc); o.g1 = own(o.g1, ss.gdn_ord0, ss.gdn_alloc);
+    o.q0 = own(o.q0, ss.qsa_ord0, ss.qsa_alloc); o.q1 = own(o.q1, ss.qsa_ord0, ss.qsa_alloc);
+    return o;
+}
+#endif
 // conversation_checkpoint_save(from) + conversation_checkpoint_restore(to) of `ids` without a host image, for two
 // sessions carved alike on the same device; the caller synchronizes the device before (as for the restore).
 // `queued`: the copies are only queued (the private copy stream), and the caller synchronizes the device after too.

@@ -63,6 +63,19 @@ void fused_gr_read(const FusedGrArgs& a, void* stream);
 void fused_gr_dequant_q8_0(const uint8_t* q8, uint16_t* bf16, int64_t n_blocks, void* stream);
 void fused_gr_quantize_q8_0(const uint16_t* bf16, uint8_t* out, int64_t n_blocks, void* stream);
 
+#if __has_include("strata/core/geometry_selected.hpp")
+struct TpXArgs;
+/// [claude 12-24] the next fused_gr_read_multi of this thread takes in an all-reduce this card has only sent (mode 1): `mine` holds its
+/// own sums of the rows' bo_prev (row t at bo_prev = mine + t * n_embd), n floats, tx the exchange (my_inbox, my_flag, epoch, rank).  The
+/// 9..16-row read loads its weights first, then waits for the peer and adds as it reads; every other form is preceded by a kernel that
+/// waits and adds.  The same bits as an all-reduce before it (`mine` itself may keep the partial sums).
+void gr_receive_attach(float* mine, long long n, const TpXArgs& tx);
+bool gr_receive_pending();
+void gr_receive_drop();
+/// wait and add now, when one is attached (a reader other than the mixer read comes next)
+void gr_receive_settle(void* stream);
+#endif
+
 /// Plan v0.3 P6: the same read for up to 8 tokens that share the weights (a verify window): the weights are read
 /// once for all of them.  `a[t]` is token t's arguments (its own R, pending write, lo, rs, inject, mixed; the four
 /// weight pointers and eps must be the same for every t); `xn_scratch` is n_tok * hc * n_embd floats.  Every
@@ -78,7 +91,9 @@ bool rdna_gr_enabled();
 /// [claude 12-15] STRATA_GR_WIDE=1: a 9..16-row hc read in one rdna_gr_fused2 pass (the production fused path only);
 /// false = not taken. The q8_1 image is never written (the caller quantizes), as with the sliced read.
 bool rdna_gr_read_wide(const FusedGrArgs* a, int n_tok, float* scratch, void* stream);
+const void* rdna_gr_barrier_words(int dev);   // [claude 12-24] a card's grid barrier counters (16 words; null: none)
 bool rdna_gr_wide_q8();   // [claude 12-19] the last rdna_gr_read_wide that ran wrote the rows' q8_1 images (the half path)
+bool rdna_gr_read_once32(const FusedGrArgs* a, int n_tok, void* stream);   // [claude 12-24] 17..32 rows in one launch (rdna_gr_once32.cuh); false = not taken
 #endif
 bool rdna_r8_scratch_init(long long elems);
 /// a BF16 image of an hc_r8 matrix (rows x cols, row-major as stored) in this device's scratch for `role` (0 down, 1 up)

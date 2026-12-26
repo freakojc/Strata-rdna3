@@ -22,6 +22,8 @@ import zipfile
 from pathlib import Path
 from unittest import mock
 
+os.environ.setdefault("STRATA_TEST_NVIDIA", "1")    # this fork stops on NVIDIA cards; the shared NVIDIA code stays tested through this switch
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
@@ -77,7 +79,7 @@ class WhereTheHashComesFrom(unittest.TestCase):
         for base in (LOCAL_BASE, r"C:\\mirror", "/mnt/mirror", "file:///srv/engine",
                      r"\\\\share\\engine"):
             self.assertTrue(setup.is_local(base), base)
-        for base in (setup.PREBUILT_URL, TAG_BASE, FORK_BASE, "https://mirror.invalid/dl/",
+        for base in (LATEST_BASE, TAG_BASE, FORK_BASE, "https://mirror.invalid/dl/",
                      "http://example.invalid/engine/"):
             self.assertFalse(setup.is_local(base), base)
 
@@ -226,14 +228,35 @@ class ArchiveVerification(unittest.TestCase):
                 setup.verify_engine_archive(self.z, ASSET, TAG_BASE)
         self.assertFalse(self.z.exists())
 
-    def test_no_digest_warns_and_installs_anyway(self):
-        # "recommend, never force": no digest (offline, rate limit, mirror, folder) is a warning, not a refusal.
-        for base in (TAG_BASE, LOCAL_BASE, "https://mirror.invalid/dl/"):
-            said = io.StringIO()
-            with self.digest(None), mock.patch.object(setup, "warn", said.write):
-                setup.verify_engine_archive(self.z, ASSET, base)     # must not raise
-            self.assertIn("NOT verified", said.getvalue(), base)
-            self.assertTrue(self.z.exists())
+    def test_no_digest_over_a_network_is_refused(self):
+        for base in (TAG_BASE, LATEST_BASE, "https://mirror.invalid/dl/"):
+            self.z.write_bytes(self.data)
+            with self.digest(None), self.assertRaises(setup.NoPublishedHash):
+                setup.verify_engine_archive(self.z, ASSET, base)
+            self.assertFalse(self.z.exists(), base)
+
+    def test_no_digest_and_the_skip_switch_installs(self):
+        os.environ["STRATA_SKIP_SHA256"] = "1"
+        with self.digest(None), mock.patch.object(setup, "warn"):
+            setup.verify_engine_archive(self.z, ASSET, "https://mirror.invalid/dl/")     # must not raise
+        self.assertTrue(self.z.exists())
+
+    def test_a_folder_of_the_users_own_warns_and_installs(self):
+        said = io.StringIO()
+        with self.digest(None), mock.patch.object(setup, "warn", said.write):
+            setup.verify_engine_archive(self.z, ASSET, LOCAL_BASE)     # must not raise
+        self.assertIn("NOT verified", said.getvalue())
+        self.assertTrue(self.z.exists())
+
+    def test_a_missing_digest_names_the_switch_and_keeps_an_installed_engine(self):
+        e = setup.NoPublishedHash("no SHA-256")
+        with mock.patch.object(setup, "fail", side_effect=SystemExit) as stop, self.assertRaises(SystemExit):
+            setup.engine_refused(ASSET, e, updating=False)
+        self.assertIn("STRATA_SKIP_SHA256=1", stop.call_args[0][1])
+        self.assertNotIn("does not match", stop.call_args[0][0])
+        with mock.patch.object(setup, "fail") as stop, mock.patch.object(setup, "warn"), mock.patch.object(setup, "say"):
+            setup.engine_refused(ASSET, e, updating=True)
+        stop.assert_not_called()
 
     def test_skip_env_skips_the_check_loudly(self):
         os.environ["STRATA_SKIP_SHA256"] = "1"
@@ -310,7 +333,7 @@ class WhatARefusalDoesToTheCaller(unittest.TestCase):
     def get_prebuilt(self, updating, digest):
         out = io.StringIO()
         with contextlib_redirect(out),                 mock.patch.object(setup, "download", self.fake_download),                 mock.patch.object(setup, "engine_digest", return_value=digest):
-            return setup.get_prebuilt(setup.PREBUILT_URL, {"arch": 89}, "gpu", updating=updating), out
+            return setup.get_prebuilt(LATEST_BASE, {"arch": 89}, "gpu", updating=updating), out
 
     def test_updating_keeps_the_installed_engine_instead_of_stopping(self):
         # The call site's own words: "a failed download must not stop the model from starting".
@@ -331,7 +354,17 @@ class WhatARefusalDoesToTheCaller(unittest.TestCase):
     def test_a_first_install_stops_because_there_is_nothing_to_fall_back_to(self):
         with mock.patch.object(setup, "download", self.fake_download),                 mock.patch.object(setup, "engine_digest", return_value=(999, "f" * 64)):
             with self.assertRaises(SystemExit):
-                setup.get_prebuilt(setup.PREBUILT_URL, {"arch": 89}, "gpu")
+                setup.get_prebuilt(LATEST_BASE, {"arch": 89}, "gpu")
+
+    def test_a_refused_first_choice_leaves_the_older_engine_known(self):
+        """An engine older than this setup wants was moved aside (its BUILD.json) before the download: a refusal puts it back."""
+        eng = Path(self.tmp.name) / "engine"
+        (eng / setup.EXE).write_bytes(b"old")
+        (eng / "BUILD.json").write_text('{"version": "0.0.1", "archs": [89]}')
+        with mock.patch.object(setup, "download", self.fake_download), mock.patch.object(setup, "engine_digest", return_value=None):
+            with self.assertRaises(SystemExit):
+                setup.get_prebuilt(LATEST_BASE, {"arch": 89}, "gpu")
+        self.assertIn("0.0.1", (eng / "BUILD.json").read_text())
 
     def test_the_cuda_and_amd_paths_both_verify(self):
         # get_prebuilt_hip downloads the AMD engine from a SECOND `download(base + ...)` call site, which

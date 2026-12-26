@@ -34,12 +34,15 @@
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/fused_gdn.hpp"
 #include "strata/kernels/qsa_select.hpp"
+#include "strata/kernels/verify_kernels.hpp"
 #include <algorithm>
 #include <cstdlib>
+#include <stdexcept>
 #include <exception>
 #include <filesystem>
 #include <cuda_runtime.h>
 #include <cmath>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -766,6 +769,15 @@ uint64_t pool_array_mapped_bytes(const ElasticPool& p, size_t a) {
     return (uint64_t) live_chunks(p, a) * strata::core::vmm_granularity();
 }
 #endif
+#if STRATA_ELASTIC_IDX
+double g_grow_ms[3] = {0, 0, 0};   // a growth's parts: chunks mapped, rows filled, chunks cleared
+double grow_lap(std::chrono::steady_clock::time_point& t) {
+    const auto n = std::chrono::steady_clock::now();
+    const double ms = std::chrono::duration<double, std::milli>(n - t).count();
+    t = n;
+    return ms;
+}
+#endif
 bool pool_grow(ElasticPool& p, int64_t cells, const std::function<strata::core::VmmChunk()>& take) {
     const uint64_t G = strata::core::vmm_granularity();
     const int64_t slots = pool_slots(p, cells);
@@ -776,6 +788,8 @@ bool pool_grow(ElasticPool& p, int64_t cells, const std::function<strata::core::
         const int64_t c0 = (int64_t) (p.off[a] / G), c1 = c0 + pool_chunks(p, a, slots);
         std::vector<int64_t> fresh;
 #if STRATA_ELASTIC_IDX
+        auto filled = [&] { if (kv_fixed()) p.live[a] = c1 - c0; };   // live only once their content is: a failed fill is done again by the next grow
+        auto lap = std::chrono::steady_clock::now();
         if (kv_fixed()) {   // the chunks past the live ones: mapped at load (the plan), only their content is new
             for (int64_t c = c0 + p.live[a]; c < c1; ++c) {
                 if (!p.range.mapped(c)) {   // past the plan (new VRAM): mapped once, here, and never unmapped
@@ -786,8 +800,8 @@ bool pool_grow(ElasticPool& p, int64_t cells, const std::function<strata::core::
                 }
                 fresh.push_back(c);
             }
+            g_grow_ms[0] += grow_lap(lap);
             if (fresh.empty()) continue;
-            p.live[a] = c1 - c0;
         } else
 #endif
         {
@@ -814,6 +828,8 @@ bool pool_grow(ElasticPool& p, int64_t cells, const std::function<strata::core::
                 std::fprintf(stderr, "strata: the elastic K/V could not fill a RoPE chunk: %s\n", cudaGetErrorString(cudaGetLastError()));
                 return false;
             }
+            g_grow_ms[1] += grow_lap(lap);
+            filled();
             continue;
         }
 #endif
@@ -824,6 +840,10 @@ bool pool_grow(ElasticPool& p, int64_t cells, const std::function<strata::core::
                              cudaGetErrorString(cudaGetLastError()));
                 return false;
             }
+#if STRATA_ELASTIC_IDX
+        g_grow_ms[2] += grow_lap(lap);
+        filled();
+#endif
     }
     return true;
 }
@@ -1035,10 +1055,28 @@ int64_t qsa_kv_elastic_need_grp(int64_t cells, int dev, int32_t group) {
     return n;
 }
 bool qsa_kv_elastic_grow_grp(int64_t cells, const std::function<strata::core::VmmChunk()>& take, int dev, int32_t group) {
+#if STRATA_ELASTIC_IDX
+    for (double& x : g_grow_ms) x = 0;
+    auto lap = std::chrono::steady_clock::now();
+    const auto t0 = lap;
+#endif
     for (auto& p : g_pools)
         if (p->dev == dev && !p->alias && p->group == group && !pool_grow(*p, cells, take)) return false;
+#if STRATA_ELASTIC_IDX
+    (void) grow_lap(lap);
+#endif
     const bool ok = alias_sync_dev(dev);
+#if STRATA_ELASTIC_IDX
+    const double alias = grow_lap(lap);
+    const bool quiet = cudaDeviceSynchronize() == cudaSuccess;
+    const double wait = grow_lap(lap), all = std::chrono::duration<double, std::milli>(lap - t0).count();
+    if (all > 20.0)
+        std::fprintf(stderr, "strata: CUDA%d K/V growth took %.1f ms: mapping %.1f, rows filled %.1f, chunks cleared %.1f, the second mappings %.1f, the card's work %.1f\n",
+                     dev, all, g_grow_ms[0], g_grow_ms[1], g_grow_ms[2], alias, wait);
+    return quiet && ok;
+#else
     return cudaDeviceSynchronize() == cudaSuccess && ok;
+#endif
 }
 int64_t qsa_kv_elastic_shrink_grp(int64_t cells, const std::function<void(strata::core::VmmChunk)>& give, int dev, int32_t group) {
     const uint64_t G = strata::core::vmm_granularity();
@@ -1215,13 +1253,237 @@ uint64_t kv_pool_bytes(const QsaShapes& s, int64_t pages, bool hybrid, bool int8
 
 void qsa_set_kv_resident(int64_t cells) { g_kv_resident = cells > 0 ? cells : 0; }
 int64_t qsa_kv_resident() { return g_kv_resident; }
-int64_t qsa_kv_resident_min() { return 20480; }
+int64_t qsa_kv_resident_min() {
+#if __has_include("strata/core/geometry_selected.hpp")
+    const QsaShapes s = strata::kernels::qsa_real_shapes();   // [claude 12-25] windows of kVerifyPolicyT rows of one conversation
+    return std::max<int64_t>(20480, strata::kernels::kv_slots_for_rows(strata::kernels::kVerifyPolicyT, s) * s.page_size);
+#else
+    return 20480;
+#endif
+}
 uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
+
+#if __has_include("strata/core/geometry_selected.hpp")
+namespace {
+const KvSharedPool* g_kvs_pool = nullptr;   // [claude 12-22] bound (kv_shared_bind)
+const int32_t* g_kvs_table = nullptr;
+int64_t g_kvs_sink = 0;
+size_t g_kvs_layer = 0;
+}  // namespace
+bool kv_shared_usable() { return g_kv_int8 && !g_kv_q4 && !g_kv_hybrid; }
+uint64_t kv_shared_cell_bytes(const ModelGeometry& g, int64_t n_layers) {
+    const QsaShapes s = qsa_shapes(g);
+    return (uint64_t) n_layers * (kv_pool_bytes(s, 1, false, true) - 64 + (uint64_t) s.idx_dim * 4) / (uint64_t) s.page_size;   // + the block key
+}
+constexpr int64_t kKvsArrays = 5;   // a layer: K, V, their scales, and the block keys (a block is a page)
+static uint64_t kv_shared_chunks(const KvSharedPool& pool, int64_t pages) {
+    const uint64_t G = vmm_granularity();
+    uint64_t n = 0;
+    for (const auto& a : pool.arrays) n += (a.second * (uint64_t) pages + G - 1) / G;
+    return n;
+}
+// one byte pattern a (layer, array, page) through either mapping, read through the other; what was there is put back
+static bool kv_lane_check(const KvSharedPool& pool, const QsaState* lane, int64_t n_layers) {
+    std::vector<uint8_t> was, pat, got;
+    for (int64_t j = 0; j < n_layers; ++j)
+        for (int a = 0; a < 2; ++a) {
+            const uint64_t per = pool.arrays[(size_t) (kKvsArrays * j + a)].second;
+            uint8_t* const solo = (uint8_t*) (a == 0 ? lane[j].k_q : lane[j].v_q);
+            uint8_t* const shared = pool.range->base() + pool.arrays[(size_t) (kKvsArrays * j + a)].first + (uint64_t) pool.lane_page * per;
+            was.resize((size_t) per); pat.resize((size_t) per); got.resize((size_t) per);
+            for (const int64_t p : {(int64_t) 0, pool.lane_pages / 2, pool.lane_pages - 1})
+                for (int way = 0; way < 2; ++way) {
+                    uint8_t* const w = (way == 0 ? shared : solo) + (uint64_t) p * per;
+                    uint8_t* const r = (way == 0 ? solo : shared) + (uint64_t) p * per;
+                    for (size_t i = 0; i < pat.size(); ++i) pat[i] = (uint8_t) (i * 31 + (size_t) (j * 7 + a * 3 + p * 13 + way * 101) + 1);
+                    if (cudaMemcpy(was.data(), r, was.size(), cudaMemcpyDeviceToHost) != cudaSuccess ||
+                        cudaMemcpy(w, pat.data(), pat.size(), cudaMemcpyHostToDevice) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess ||
+                        cudaMemcpy(got.data(), r, got.size(), cudaMemcpyDeviceToHost) != cudaSuccess ||
+                        cudaMemcpy(w, was.data(), was.size(), cudaMemcpyHostToDevice) != cudaSuccess || got != pat) {
+                        (void) cudaGetLastError();
+                        std::fprintf(stderr, "strata: shared K/V pool: the solo session's cells do not read back through the pool (layer %lld, array %d, page %lld)\n",
+                                     (long long) j, a, (long long) p);
+                        return false;
+                    }
+                }
+        }
+    return cudaDeviceSynchronize() == cudaSuccess;
+}
+bool kv_shared_open(const ModelGeometry& g, int64_t n_layers, int64_t max_pages, int64_t pages, bool poison, KvSharedPool& pool,
+                    const QsaState* lane, int64_t lane_cells) {
+    const QsaShapes s = qsa_shapes(g);
+    const uint64_t rows = (uint64_t) s.page_size * s.n_head_kv, sc = (uint64_t) (s.head_dim / strata::kernels::KV_Q8_GROUP), G = vmm_granularity();
+    pool = KvSharedPool{};
+    if (G == 0 || pages < 1 || max_pages < pages || s.page_size != s.idx_block) return false;   // (a page = a block: its key is found through the page table)
+    pool.max_pages = max_pages;
+    uint64_t at = 0;
+    for (int64_t j = 0; j < n_layers; ++j)
+        for (const uint64_t per : {rows * s.head_dim, rows * s.head_dim, rows * sc * 2, rows * sc * 2, (uint64_t) s.idx_dim * 4}) {   // each array from a chunk of its own on
+            pool.arrays.emplace_back(at, per);
+            at += (per * (uint64_t) max_pages + G - 1) / G * G;
+        }
+    auto theirs = std::make_shared<std::vector<int64_t>>();   // chunks mapped here that the solo session's pools own and free
+    pool.range = std::shared_ptr<VmmRange>(new VmmRange, [theirs](VmmRange* r) { for (const int64_t c : *theirs) (void) r->unmap(c); delete r; });
+    if (!pool.range->reserve(at)) { pool = KvSharedPool{}; return false; }
+    uint8_t* const b = pool.range->base();
+    for (size_t a = 0; a < pool.arrays.size(); a += kKvsArrays)
+        pool.layers.push_back({(int8_t*) (b + pool.arrays[a].first), (int8_t*) (b + pool.arrays[a + 1].first),
+                               (uint16_t*) (b + pool.arrays[a + 2].first), (uint16_t*) (b + pool.arrays[a + 3].first),
+                               (float*) (b + pool.arrays[a + 4].first)});
+    if (lane != nullptr && lane_cells > 0) {
+        const uint64_t per0 = pool.arrays[0].second;
+        const int64_t n = (int64_t) ((uint64_t) (lane_cells / s.page_size) * per0 / G);   // whole chunks of every K / V array
+        bool ok = kv_fixed() && n > 0 && G % per0 == 0 && (int64_t) (G / per0) * (n + 1) <= pages;   // (kv_fixed: the solo session never unmaps a chunk)
+        for (int64_t j = 0; ok && j < n_layers; ++j) {
+            const int32_t e = lane[j].kv_elastic;
+            ok = e >= 0 && (size_t) e < g_pools.size() && !g_pools[(size_t) e]->alias && g_pools[(size_t) e]->off.size() >= 2;
+            for (size_t a = 0; ok && a < 2; ++a) {
+                const ElasticPool& sp = *g_pools[(size_t) e];
+                const int64_t c0 = (int64_t) (sp.off[a] / G), at0 = (int64_t) (pool.arrays[(size_t) (kKvsArrays * j) + a].first / G) + 1;
+                ok = pool.arrays[(size_t) (kKvsArrays * j) + a].second == per0 && sp.per_slot[a] == per0 && live_chunks(sp, a) >= n;
+                for (int64_t c = 0; ok && c < n; ++c) {
+                    const VmmChunk h = sp.range.handle(c0 + c);
+                    if (h == 0 || !pool.range->map_range(at0 + c, at0 + c + 1, [h] { return h; })) { ok = false; break; }
+                    theirs->push_back(at0 + c);
+                }
+            }
+        }
+        pool.lane_page = (int64_t) (G / per0);   // chunk 0 holds the sink run
+        pool.lane_pages = n * pool.lane_page;
+        if (!ok || !kv_lane_check(pool, lane, n_layers)) { kv_shared_close(pool); return false; }
+    }
+    if (!kv_shared_extend(pool, pages, poison)) { kv_shared_close(pool); return false; }
+    return true;
+}
+int64_t kv_shared_pages_in(const KvSharedPool& pool, uint64_t room, int64_t unit) {
+    const uint64_t G = vmm_granularity(), have = kv_shared_chunks(pool, pool.pages), can = have + room / G;
+    int64_t lo = pool.pages / unit, hi = pool.max_pages / unit;
+    while (lo < hi) {   // the chunk count grows with the pages
+        const int64_t mid = (lo + hi + 1) / 2;
+        if (kv_shared_chunks(pool, mid * unit) <= can) lo = mid; else hi = mid - 1;
+    }
+    return std::max(pool.pages, lo * unit);
+}
+bool kv_shared_extend(KvSharedPool& pool, int64_t pages, bool poison) {
+    const uint64_t G = vmm_granularity();
+    if (pages <= pool.pages) return true;
+    if (pages > pool.max_pages || pool.tail != nullptr) return false;   // (the tail is the pool's END)
+    std::vector<int64_t> fresh;
+    bool ok = true;
+    for (const auto& a : pool.arrays) {
+        const int64_t lo = (int64_t) (a.first / G), hi = lo + (int64_t) ((a.second * (uint64_t) pages + G - 1) / G);
+        for (int64_t c = lo; c < hi; ++c) if (!pool.range->mapped(c)) fresh.push_back(c);
+        ok = ok && pool.range->map_range(lo, hi, [] { return (VmmChunk) 0; });
+        if (!ok) break;
+    }
+    for (size_t k = 0; ok && k < fresh.size(); ++k)
+        ok = cudaMemset(pool.range->base() + (uint64_t) fresh[k] * G, poison ? 0x5a : 0, G) == cudaSuccess;
+    ok = ok && cudaDeviceSynchronize() == cudaSuccess;
+    if (!ok) {   // nothing uses the new chunks yet
+        (void) cudaGetLastError();
+        for (const int64_t c : fresh) if (const VmmChunk h = pool.range->unmap(c); h != 0) vmm_chunk_free(h);
+        return false;
+    }
+    pool.pages = pages;
+    pool.bytes = kv_shared_chunks(pool, pages) * G;
+    return true;
+}
+void kv_shared_close(KvSharedPool& pool) {
+    pool.tail.reset();   // the second mapping goes before the one that owns the chunks
+    pool = KvSharedPool{};
+}
+int64_t kv_shared_tail_page(const KvSharedPool& pool, uint64_t bytes) {
+    if (pool.tail == nullptr || bytes == 0 || bytes > pool.tail_bytes) return -1;
+    return pool.tail_from[(size_t) ((bytes + vmm_granularity() - 1) / vmm_granularity() - 1)];
+}
+bool kv_shared_tail(KvSharedPool& pool, int64_t first_page) {
+    const uint64_t G = vmm_granularity();
+    if (G == 0 || pool.range == nullptr || pool.tail != nullptr || first_page <= pool.lane_page + pool.lane_pages || first_page >= pool.pages) return false;
+    std::vector<std::pair<int64_t, VmmChunk>> hs;   // (first page in the chunk, the chunk)
+    for (const auto& a : pool.arrays) {
+        const int64_t lo = (int64_t) ((a.first + a.second * (uint64_t) first_page + G - 1) / G), hi = (int64_t) (a.first / G + (a.second * (uint64_t) pool.pages + G - 1) / G);
+        for (int64_t c = lo; c < hi; ++c) {
+            const VmmChunk h = pool.range->handle(c);
+            if (h == 0) return false;
+            hs.emplace_back((int64_t) (((uint64_t) c * G - a.first) / a.second), h);
+        }
+    }
+    if (hs.empty()) return false;
+    std::stable_sort(hs.begin(), hs.end(), [](const auto& x, const auto& y) { return x.first > y.first; });
+    auto n = std::make_shared<int64_t>(0);   // mapped here; the pool's own range owns and frees every one
+    std::shared_ptr<VmmRange> t(new VmmRange, [n](VmmRange* r) { for (int64_t c = 0; c < *n; ++c) (void) r->unmap(c); delete r; });
+    if (!t->reserve((uint64_t) hs.size() * G)) return false;
+    for (size_t c = 0; c < hs.size(); ++c) {
+        if (!t->map_range((int64_t) c, (int64_t) c + 1, [&] { return hs[c].second; })) { (void) cudaGetLastError(); return false; }
+        *n = (int64_t) c + 1;
+    }
+    pool.tail_from.clear();
+    for (const auto& h : hs) pool.tail_from.push_back(h.first);
+    pool.tail = std::move(t);
+    pool.tail_bytes = (uint64_t) hs.size() * G;
+    return true;
+}
+void kv_shared_bind(const KvSharedPool* pool, const int32_t* table, int64_t sink_pages) {
+    if (table != nullptr && sink_pages < 1) throw std::invalid_argument("kv_shared_bind: a shared K/V pool needs a sink run of a page at least");   // (a page number is taken modulo it)
+    g_kvs_pool = pool; g_kvs_table = table; g_kvs_sink = sink_pages; g_kvs_layer = 0;
+}
+bool kv_shared_upload(const QsaState& st, int64_t p0, int64_t p1) {
+    if (st.kv_pages == nullptr || p0 < 0 || p1 > st.n_pages || p0 > p1) return false;
+    return p0 == p1 || cudaMemcpy(st.page_table + p0, st.kv_pages + p0, (size_t) (p1 - p0) * 4, cudaMemcpyHostToDevice) == cudaSuccess;
+}
+uint64_t kv_shared_run_bytes(const KvSharedPool& pool, int64_t unit) {
+    uint64_t n = 0;
+    for (const auto& a : pool.arrays) n += a.second * (uint64_t) unit;
+    return n;
+}
+bool kv_shared_move(const KvSharedPool& pool, int64_t unit, const int32_t* runs, uint8_t* const* at, int n, uint8_t* stage, bool out) {
+    const size_t L = pool.arrays.size() / kKvsArrays;
+    const uint64_t R = kv_shared_run_bytes(pool, unit), pitch = L > 1 ? pool.arrays[kKvsArrays].first - pool.arrays[0].first : 0, one = L > 0 ? R / L : 0;
+    if (L == 0 || pool.range == nullptr) return false;
+    for (int i = 0; i < n; ++i) {
+        if (runs[i] < 0 || ((int64_t) runs[i] + 1) * unit > pool.pages) return false;
+        if (!out && cudaMemcpyAsync(stage + (uint64_t) i * R, at[i], R, cudaMemcpyHostToDevice, nullptr) != cudaSuccess) return false;
+    }
+    for (int i = 0; i < n; ++i) {
+        uint64_t in = 0;   // a layer's arrays, one after the other
+        for (size_t a = 0; a < kKvsArrays; ++a) {
+            const uint64_t w = pool.arrays[a].second * (uint64_t) unit;
+            if (w % 16 != 0) return false;
+            strata::kernels::kv_run_pack(pool.range->base() + pool.arrays[a].first + (uint64_t) runs[i] * w, pitch, stage + (uint64_t) i * R + in, one, w, (int) L, out);
+            in += w;
+        }
+    }
+    for (int i = 0; out && i < n; ++i)
+        if (cudaMemcpyAsync(at[i], stage + (uint64_t) i * R, R, cudaMemcpyDeviceToHost, nullptr) != cudaSuccess) return false;
+    return true;
+}
+bool kv_shared_shift(const KvSharedPool& pool, int64_t unit, const int32_t* from, const int32_t* to, int n, uint8_t* stage) {
+    const size_t L = pool.arrays.size() / kKvsArrays;
+    const uint64_t R = kv_shared_run_bytes(pool, unit), pitch = L > 1 ? pool.arrays[kKvsArrays].first - pool.arrays[0].first : 0, one = L > 0 ? R / L : 0;
+    if (L == 0 || pool.range == nullptr || stage == nullptr) return false;
+    for (int i = 0; i < n; ++i)
+        for (const int32_t r : {from[i], to[i]}) if (r < 0 || ((int64_t) r + 1) * unit > pool.pages) return false;
+    for (const bool out : {true, false})
+        for (int i = 0; i < n; ++i) {
+            uint64_t in = 0;
+            for (size_t a = 0; a < kKvsArrays; ++a) {
+                const uint64_t w = pool.arrays[a].second * (uint64_t) unit;
+                if (w % 16 != 0) return false;
+                strata::kernels::kv_run_pack(pool.range->base() + pool.arrays[a].first + (uint64_t) (out ? from : to)[i] * w, pitch, stage + (uint64_t) i * R + in, one, w, (int) L, out);
+                in += w;
+            }
+        }
+    return true;
+}
+#endif
 
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells) {
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
     uint64_t n = 0;
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (g_kvs_pool == nullptr)   // a shared pool's states own no cells
+#endif
     if (!(g_kv_elastic && p.mode == 0))   // the elastic K/V's pools are in their own VMM range
         n += kv_pool_bytes(s, p.slots, g_kv_hybrid && ring_cells <= 0,
                            g_kv_int8 || g_kv_hybrid) + 4 * 16;   // K/V pools (the VRAM slots)
@@ -1231,6 +1493,9 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
     n += (uint64_t) s.idx_dim * 4;                                             // dead
 #if STRATA_ELASTIC_IDX
     const bool idx_elastic = g_kv_elastic && p.mode == 0 && p.pooled_rows == p.pages + 2 && s.page_size == s.idx_block;
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (g_kvs_pool == nullptr)   // (a shared pool holds the keys too)
+#endif
     if (!idx_elastic) n += (uint64_t) p.pooled_rows * s.idx_dim * 4;          // pooled
     n += 16;                                                                   // block_pos
     if (with_rope && !idx_elastic) n += (uint64_t) max_cells * (s.n_rot / 2) * 4 * 2;   // cos + sin tables
@@ -1268,6 +1533,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
 #if STRATA_ELASTIC_IDX
     bool idx_elastic = false;
     float* idx_pooled_at = nullptr;
+    float* kvs_keys = nullptr;   // the shared pool's key arena
     float* rope_cos_at = nullptr;
     float* rope_sin_at = nullptr;
 #if STRATA_QSA_DPF_LAYOUT
@@ -1412,6 +1678,13 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
 #endif
         st.kv_elastic = (int32_t) g_pools.size();
         g_pools.push_back(std::move(pool));
+#if __has_include("strata/core/geometry_selected.hpp")
+    } else if (g_kvs_pool != nullptr) {
+        if (!st.kv_int8 || p.mode != 0 || g_kvs_layer >= g_kvs_pool->layers.size()) return 0;
+        const KvSharedPool::Layer& l = g_kvs_pool->layers[g_kvs_layer++];
+        st.k_q = l.k_q; st.v_q = l.v_q; st.k_scale = l.k_scale; st.v_scale = l.v_scale; kvs_keys = l.key;
+        st.kv_pages = g_kvs_table;
+#endif
     } else if (st.kv_hybrid) {
         st.k_q = c.take<int8_t>(rows * s.head_dim);
         st.k_scale = c.take<uint16_t>(rows * (s.head_dim / strata::kernels::KV_Q8_GROUP));
@@ -1447,7 +1720,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.idx_dead = c.take<float>((uint64_t) s.idx_dim);
     st.idx_pooled_rows = p.pooled_rows;
 #if STRATA_ELASTIC_IDX
-    st.idx_pooled = idx_elastic ? idx_pooled_at : c.take<float>((uint64_t) p.pooled_rows * s.idx_dim);
+    st.idx_pooled = kvs_keys != nullptr ? kvs_keys : idx_elastic ? idx_pooled_at : c.take<float>((uint64_t) p.pooled_rows * s.idx_dim);
 #if STRATA_QSA_DPF_LAYOUT
     st.idx_shadow = idx_elastic ? shadow_at : nullptr;
 #endif
@@ -1546,7 +1819,12 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     if (p.mode == 0) {
         std::vector<int32_t> tab((size_t) pages);
         for (int64_t i = 0; i < pages; ++i) tab[(size_t) i] = (int32_t) i;
-        cudaMemcpy(st.page_table, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice);
+#if __has_include("strata/core/geometry_selected.hpp")
+        if (st.kv_pages != nullptr)
+            for (int64_t i = 0; i < pages; ++i) tab[(size_t) i] = (int32_t) (i % g_kvs_sink);
+#endif
+        if (cudaMemcpy(st.page_table, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess)
+            throw std::runtime_error(std::string("the K/V page table could not be written: ") + cudaGetErrorString(cudaGetLastError()));
     } else if (p.mode == 1) {
         strata::kernels::kv_stream_reset(st.map, nullptr);
     } else {
@@ -1566,6 +1844,10 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     const int64_t live_slots = st.kv_elastic >= 0 ? pool_slots_mapped(*g_pools[(size_t) st.kv_elastic]) : st.n_slots;
 #endif
     const size_t rows = (size_t) live_slots * s.n_head_kv * s.page_size;
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (st.kv_pages != nullptr) {}   // the pool holds other streams' cells
+    else
+#endif
     if (st.kv_hybrid) {
         cudaMemsetAsync(st.k_q, 0, rows * s.head_dim, cs);
         cudaMemsetAsync(st.k_scale, 0, rows * (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2, cs);
@@ -1598,6 +1880,9 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
                 return;
             }
     }
+#endif
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (st.kv_pages != nullptr) return;   // the shared pool's keys: not this state's to clear
 #endif
     cudaMemsetAsync(st.idx_pooled, 0, (size_t) st.idx_pooled_rows * s.idx_dim * 4, cs);
 }
@@ -1708,9 +1993,12 @@ bool qsa_stream_begin(QsaState& st, const ModelGeometry& g, int64_t resident_pag
     if (!p.alias) p.kv_cap = S;   // an alias follows its source pools' chunks
     return true;
 }
-void qsa_stream_end(QsaState& st) {
-    if (st.kv_elastic < 0 || st.kv_mode != 1) return;
+bool qsa_stream_end(QsaState& st) {
+    if (st.kv_elastic < 0 || st.kv_mode != 1) return true;
     ElasticPool& p = *g_pools[(size_t) st.kv_elastic];
+    std::vector<int32_t> tab((size_t) st.n_pages);   // the table first: without it a resident session would read through the streamed one (-1: not resident)
+    for (int64_t i = 0; i < st.n_pages; ++i) tab[(size_t) i] = (int32_t) i;
+    if (cudaMemcpy(st.page_table, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) return false;
     if (!p.alias) p.kv_cap = -1;
     st.kv_mode = 0;
     st.n_slots = p.n_slots;
@@ -1719,9 +2007,7 @@ void qsa_stream_end(QsaState& st) {
     st.map.page_table = st.page_table;
     st.map.n_blocks = st.n_pages;
     st.map.n_slots = p.n_slots;
-    std::vector<int32_t> tab((size_t) st.n_pages);
-    for (int64_t i = 0; i < st.n_pages; ++i) tab[(size_t) i] = (int32_t) i;
-    cudaMemcpy(st.page_table, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice);
+    return true;
 }
 bool qsa_stream_restore(QsaState& st, const ModelGeometry& g, int64_t cells) {
     if (st.kv_elastic < 0 || st.kv_mode != 0) return false;
@@ -1733,11 +2019,15 @@ bool qsa_stream_restore(QsaState& st, const ModelGeometry& g, int64_t cells) {
     return cudaDeviceSynchronize() == cudaSuccess;
 }
 #endif
-void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* ids, const int32_t* steps, int64_t n_q,
+bool qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* ids, const int32_t* steps, int64_t n_q,
                     int64_t cap, void* stream) {
-    if (st.kv_mode != 1) return;
+    if (st.kv_mode != 1) return true;
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (strata::kernels::kv_slots_for_rows(n_q, qsa_shapes(g)) > st.map.n_slots) return false;
+#endif
     strata::kernels::kv_stream_resolve(st.map, qsa_attn_pools(st), st.host, qsa_kv_format(st), ids, steps, n_q, cap,
                                        qsa_shapes(g), stream);
+    return true;
 }
 
 #if __has_include("strata/core/geometry_selected.hpp")
@@ -1750,7 +2040,8 @@ bool qsa_kv_resolve_rows(const QsaState* const* sts, const int* q0, const int* n
     strata::kernels::KvHostPools hosts[strata::kernels::kKvResolveMaxMaps];
     const int fmt = qsa_kv_format(*sts[0]);
     for (int i = 0; i < n; ++i) {
-        if (sts[i]->kv_mode != 1 || qsa_kv_format(*sts[i]) != fmt) return false;
+        if (sts[i]->kv_mode != 1 || qsa_kv_format(*sts[i]) != fmt ||
+            strata::kernels::kv_slots_for_rows(nq[i], qsa_shapes(g)) > sts[i]->map.n_slots) return false;
         maps[i] = sts[i]->map;
         pools[i] = qsa_attn_pools(*sts[i]);
         hosts[i] = sts[i]->host;
@@ -2002,6 +2293,7 @@ if (!normalize_rotate(b.q_idx, w_iqn, (int) g.idx_q_heads, (int) g.idx_key_dim))
 int64_t max_blocks = (st.max_cells / s.idx_block) + 2;
     if (g_fast_select) {
         // Plan v0.3 P7: block-level FP32 scores and a radix selection over blocks (qsa_select.hpp).
+        flat_keys_only(st, "single step");
         qsa_block_scores(st.idx_pooled, st.idx_dead, b.q_idx, st.step, 1, max_blocks, s, b.cell_scores, stream);
         qsa_block_topk(b.cell_scores, st.step, 1, max_blocks, cap, s, b.ids, stream);
     } else {

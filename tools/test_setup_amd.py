@@ -212,7 +212,7 @@ class GpuLists(unittest.TestCase):
         """build_engine_hip compiles for the set of the chosen cards' archs and records it in BUILD.json."""
         calls = {}
         saved = {k: getattr(setup, k) for k in ("ROOT", "rocm_root", "cmake_build", "source_hash", "source_version",
-                                                "ok", "shutil")}
+                                                "ok", "shutil", "get_rocwmma")}
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
 
@@ -226,6 +226,7 @@ class GpuLists(unittest.TestCase):
                 copy2 = staticmethod(lambda a, b: Path(b).write_text(Path(a).read_text()))
             setup.ROOT, setup.cmake_build, setup.ok, setup.shutil = root, fake_build, lambda *a: None, Sh
             setup.source_hash, setup.source_version = (lambda *a: "h"), (lambda: "0.1.31")
+            setup.get_rocwmma = lambda: root / "rocwmma"     # (the real one downloads the headers)
             setup.rocm_root = lambda archs: (calls.setdefault("archs", archs) and root, [str(root / "lib")])
             try:
                 setup.build_engine_hip({"arch": "gfx1201", "archs": ["gfx1201", "gfx1100", "gfx1201"]}, root)
@@ -502,6 +503,17 @@ class CalibrationKey(unittest.TestCase):
     def test_two_cards_of_one_arch_are_two_keys(self):
         keys = {setup.hardware_key(self.cfg(i)) for i in (0, 1, 2)}
         self.assertEqual(len(keys), 3)
+
+    def test_two_cards_of_one_name_and_another_kv_are_other_keys(self):
+        twins = [{"index": i, "name": "AMD Radeon RX 7900 XTX", "vram_gb": 23.98, "arch": "gfx1100", "bus": f"0000:0{i + 3}:00.0"} for i in (0, 1)]
+        with mock.patch.object(setup, "amd_gpus", lambda *a, **k: [dict(g) for g in twins]):
+            keys = [setup.hardware_key(self.cfg(i)) for i in (0, 1)]
+            self.assertNotEqual(*keys)
+            self.assertTrue(keys[1].endswith("|text|slot 0000:04:00.0"))
+            self.assertTrue(setup.hardware_key(self.cfg([0, 1])).endswith("|text"))        # both are in use: nothing to tell apart
+        q4 = self.cfg(0)
+        q4["args"] = ["--max-context", "32768", "--kv", "q4"]
+        self.assertEqual(setup.hardware_key(q4), setup.hardware_key(self.cfg(0)) + "|kv q4")
 
     def test_a_split_names_every_card(self):
         self.assertTrue(setup.hardware_key(self.cfg([1, 0])).startswith(

@@ -49,7 +49,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
-from strata_control import acquisition, longpath
+from strata_control import acquisition, longpath, release_source
 from strata_control.targets import BACKEND_MATRIX, backend_supported, host_platform
 
 SCHEMA_VERSION = 2
@@ -82,8 +82,8 @@ class EngineMissing(acquisition.AcquisitionRefused):
         RuntimeError.__init__(
             self,
             (f"{notice} (" if notice else "") + f"No engine for this PC was found{where}: {reason}" + (")" if notice else "") + ". The app never downloads an engine while it "
-            f"starts or serves. Download the engine for your GPU with Update engine in the app's Settings, or with "
-            f"`strata update` (or `strata install`) in the Terminal, or copy an engine package into the component folder.")
+            f"starts or serves. {release_source.SOURCE['project']} publishes no ready-made engines: on Linux ./setup.sh compiles one for your AMD card and starts the model with it; "
+            f"a package of your own can be installed with `strata update --feed` or copied into the component folder.")
         self.what = "the engine component"
         self.command = "strata install"
 
@@ -427,6 +427,21 @@ def verify(component: EngineComponent, *, full: bool = False) -> None:
         raise IntegrityProblem(f"{component.entrypoint} is not executable")
 
 
+def refuse_unlisted(component: EngineComponent) -> None:
+    """Raise IntegrityProblem when the folder holds anything its manifest does not list. For a package that just arrived, before it is
+    installed: a library beside the engine is loaded with it, and a signature covers only what the manifest names. (Not at a start: an
+    installed engine's folder may have a log or a file manager's own file in it.)"""
+    folder = longpath.long_path(component.root)
+    listed = {rel for rel, _digest, _size in component.files} | {MANIFEST}
+    extra = []
+    for base, dirs, names in os.walk(folder):
+        here = Path(base)
+        links = [d for d in dirs if (here / d).is_symlink()]      # (not walked into)
+        extra += [rel for rel in ((here / n).relative_to(folder).as_posix() for n in names + links) if rel not in listed]
+    if extra:
+        raise IntegrityProblem(f"it holds {len(extra)} file{'s' if len(extra) > 1 else ''} its manifest does not list ({', '.join(sorted(extra)[:3])})")
+
+
 def runtime_version() -> str | None:
     try:
         return RUNTIME_VERSION_FILE.read_text(encoding="utf-8").strip() or None
@@ -436,9 +451,22 @@ def runtime_version() -> str | None:
 
 # ----------------------------------------------------------------------------------------------- the GPU
 
+def amd_card_here() -> bool:
+    """Has this PC an AMD card Strata has kernels for?  (The small Radeon inside most Ryzen processors is not one.)"""
+    return any(a in archs for a in hip_archs_present() for _, archs in HIP_FAMILIES)
+
+
 def detect_backend(environ=None) -> tuple[str | None, str]:
-    """(backend, how) for this machine: the engine family its GPU needs. Bounded, read-only probes of tools that are
-    already installed; ``STRATA_ENGINE_BACKEND`` overrides (the tests and the support desk use it)."""
+    """(backend, how) for this machine: the engine family its GPU needs.  This project is for AMD cards: one that Strata can use is
+    used also beside an NVIDIA card.  ``STRATA_ENGINE_BACKEND`` overrides (the tests and the support desk use it)."""
+    backend, how = _detect_backend(environ)
+    if backend == "cuda" and how != "environment" and amd_card_here():
+        return "hip", "an AMD card beside an NVIDIA one"
+    return backend, how
+
+
+def _detect_backend(environ=None) -> tuple[str | None, str]:
+    """The probes: bounded and read-only, of tools that are already installed."""
     environ = os.environ if environ is None else environ
     forced = environ.get(ENV_BACKEND, "").strip().lower()
     if forced:
@@ -844,16 +872,17 @@ def arch_notice(built: tuple[str, ...], here: list[str]) -> str:
             f"Ask for the {make(have)} build.")
 
 
-RELEASES_URL = "https://github.com/Niko1221/Strata/releases"
 MAKE_NAMES = {"cuda": "NVIDIA", "hip": "AMD", "sycl": "Intel"}
 
 
 def wrong_make_notice(built: str, archs: tuple[str, ...], here: str) -> str:
     """The plain sentence for a build made for another make of graphics card than this computer has (an AMD build on an NVIDIA PC)."""
+    if here == "cuda":
+        return release_source.NO_NVIDIA
     families = sorted({hip_family(a) for a in archs if any(a in group for _, group in HIP_FAMILIES)})
     built_for = f"AMD {' and '.join(families)}" if built == "hip" and families else MAKE_NAMES.get(built, built)
     make = MAKE_NAMES.get(here, here)
-    return f"This Strata is for {built_for} cards. Your PC has an {make} card: download the {make} version from {RELEASES_URL}"
+    return f"This Strata is for {built_for} cards. Your PC has an {make} card, and {release_source.SOURCE['project']} publishes no ready-made engine for it."
 
 
 def resolve(root: Path | None = None, *, backend: str | None = None, target: str | None = None,
@@ -869,6 +898,8 @@ def resolve(root: Path | None = None, *, backend: str | None = None, target: str
     how = "requested"
     if wanted is None:
         wanted, how = detect_backend()
+        if how == "an AMD card beside an NVIDIA one" and not any(i.backend == "hip" for i in found) and any(i.backend == "cuda" for i in found):
+            wanted, how = "cuda", "installed engine"      # the person's own NVIDIA engine stays the one that starts
     if wanted is None:
         # no GPU tool answered: only a CPU engine can be started
         wanted = "cpu"
@@ -984,5 +1015,6 @@ def status(root: Path | None = None, *, backend: str | None = None, full: bool =
         report["engine"] = chosen.to_dict()
         report["usable"] = True
     except EngineMissing as exc:
-        report["notice"] = getattr(exc, "driver_notice", None) or getattr(exc, "plain_notice", None) or str(exc)
+        report["notice"] = getattr(exc, "driver_notice", None) or getattr(exc, "plain_notice", None) or (
+            release_source.NO_NVIDIA if report["backend"] == "cuda" and not isinstance(exc, EngineIntegrityError) else str(exc))
     return report

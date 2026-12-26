@@ -24,10 +24,12 @@
 // SOFTWARE.
 
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/launch_fail.hpp"
 #if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP)
 #include <cstring>
 #include "strata/kernels/megakernel.hpp"   // [claude 12-15] MkMat (q80_wmma.cuh)
 #endif
+#include "strata/kernels/wave_wait.cuh"
 #include "strata/kernels/kacq.cuh"   // [claude] q4aql: STRATA_KACQ (in-kernel acquire, selected geometries)
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
@@ -35,6 +37,7 @@
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/sm75_series.hpp"
 #include "s26_tsum.cuh"
+#include "prod.cuh"
 #if !defined(__HIPCC__)
 #include "q8_1_il.cuh"
 #endif
@@ -184,7 +187,7 @@ __global__ void native_quantize_q8_1_kernel(const float* x_, Q81Block* y_, int n
 __launch_bounds__(QUANT_THREADS, 1)
 __global__ void native_swiglu_quantize_q8_1_kernel(const float* __restrict__ gate,
                                                    const float* __restrict__ up,
-                                                   Q81Block* __restrict__ y, int n_in) {
+                                                   Q81Block* __restrict__ y, int n_in) { STRATA_KACQ();
     const int i = int(blockIdx.x) * QUANT_THREADS + int(threadIdx.x);
     if (i >= n_in) return; // n_in is a multiple of 32: only whole warps return.
     const float gi = gate[i];
@@ -214,11 +217,11 @@ __device__ __forceinline__ float q5_q8_dot_impl(
         const int v1i = vl1i | vh1i;
         const int dot1 = STRATA_DP4A(v0i, u[2 * i], STRATA_DP4A(v1i, u[2 * i + 1], 0));
         const int dot2 = STRATA_DP4A(0x01010101, u[2 * i], STRATA_DP4A(0x01010101, u[2 * i + 1], 0));
-        sumf_d += d8[i] * (dot1 * sc[i]);
-        sumf_m += d8[i] * (dot2 * m[i]);
+        sumf_d = __fmaf_rn(d8[i], (float) (dot1 * sc[i]), sumf_d);
+        sumf_m = __fmaf_rn(d8[i], (float) (dot2 * m[i]), sumf_m);
     }
     const float2 dm5f = __half22float2(dm5);
-    return dm5f.x * sumf_d - dm5f.y * sumf_m;
+    return __fmaf_rn(dm5f.x, sumf_d, -(dm5f.y * sumf_m));
 }
 
 __device__ __forceinline__ float q5_q8_dot(const Q5KBlock* __restrict__ bq5,
@@ -305,7 +308,7 @@ __global__ void native_q5_k_mmvq_kernel(const Q5KBlock* __restrict__ w,
 // Exact pinned vec_dot_q2_0_q8_1: each thread handles one 32-element chunk.
 // The weight block is only 2-byte aligned, so qs is intentionally loaded as
 // int16_t, unlike the naturally 4-byte aligned activation codes.
-__device__ __forceinline__ float q2_q8_dot(const Q20Block* __restrict__ w,
+__device__ __forceinline__ Prod q2_q8_dot(const Q20Block* __restrict__ w,
                                           const Q81Block* __restrict__ x, int iqs) {
     const float d2 = w->d;
     const int16_t* qs = reinterpret_cast<const int16_t*>(w->qs) + iqs * 4;
@@ -325,7 +328,7 @@ __device__ __forceinline__ float q2_q8_dot(const Q20Block* __restrict__ w,
         sumi = STRATA_DP4A(v, qy, sumi);
     }
     const float d8 = __low2float(chunk->ds);
-    return d2 * d8 * sumi;
+    return Prod{d2 * d8, (float) sumi};
 }
 
 // Q2_0 generic MMVQ: QK=64, QI=2, VDR=1, 64 blocks per iteration.
@@ -377,7 +380,7 @@ __device__ __forceinline__ int load_int_b2(const void* ptr, int i32) {
     return value;
 }
 
-__device__ __forceinline__ float q3_q8_dot_impl(int vl, int vh, const int* __restrict__ u,
+__device__ __forceinline__ Prod q3_q8_dot_impl(int vl, int vh, const int* __restrict__ u,
                                               const uint8_t* __restrict__ scales,
                                               int scale_offset, float d3,
                                               const float* __restrict__ d8) {
@@ -395,12 +398,12 @@ __device__ __forceinline__ float q3_q8_dot_impl(int vl, int vh, const int* __res
         const int vil = (vl >> (2 * i)) & 0x03030303;
         const int vih = ((vh >> i) << 2) & 0x04040404;
         const int vi = __vsubss4(vil, vih);
-        sumf += d8[i] * (STRATA_DP4A(vi, u[i], 0) * sc);
+        sumf = __fmaf_rn(d8[i], (float) (STRATA_DP4A(vi, u[i], 0) * sc), sumf);
     }
-    return d3 * sumf;
+    return Prod{d3, sumf};
 }
 
-__device__ __forceinline__ float q3_q8_dot(const Q3KBlock* __restrict__ w,
+__device__ __forceinline__ auto q3_q8_dot(const Q3KBlock* __restrict__ w,
                                           const Q81Block* __restrict__ x, int iqs) {
     const int bq8_offset = 4 * (iqs / 8);
     const int scale_offset = iqs - iqs % 8 + (iqs % 8) / 4;
@@ -491,7 +494,7 @@ __device__ __forceinline__ int2 iq4_table_lookup(int q4) {
 // Exact pinned vec_dot_iq4_xs_q8_1: a lane consumes one 32-element subblock,
 // computes integer dot products, applies signed scale in the integer domain,
 // then multiplies the two half scales and integer sum in the original order.
-__device__ __forceinline__ float iq4_xs_q8_dot(const IQ4XSBlock* __restrict__ w,
+__device__ __forceinline__ Prod iq4_xs_q8_dot(const IQ4XSBlock* __restrict__ w,
                                               const Q81Block* __restrict__ x, int iqs) {
     int sumi = 0;
 #pragma unroll
@@ -507,7 +510,7 @@ __device__ __forceinline__ float iq4_xs_q8_dot(const IQ4XSBlock* __restrict__ w,
                    (((w->scales_h >> (iqs / 2)) & 0x03) << 4);
     sumi *= ls - 32;
     const float d = __half2float(w->d) * __low2float(x[iqs / 4].ds);
-    return d * sumi;
+    return Prod{d, (float) sumi};
 }
 
 // IQ4_XS generic MMVQ: QK=256, QI=32, VDR=4,16 blocks per iteration.
@@ -562,11 +565,11 @@ __device__ __forceinline__ float q4_q8_dot_impl(
         const int v1i = (v[1] >> (4 * i)) & 0x0f0f0f0f;
         const int dot1 = STRATA_DP4A(v1i, u[2 * i + 1], STRATA_DP4A(v0i, u[2 * i], 0));
         const int dot2 = STRATA_DP4A(0x01010101, u[2 * i + 1], STRATA_DP4A(0x01010101, u[2 * i], 0));
-        sumf_d += d8[i] * (dot1 * sc[i]);
-        sumf_m += d8[i] * (dot2 * m[i]);
+        sumf_d = __fmaf_rn(d8[i], (float) (dot1 * sc[i]), sumf_d);
+        sumf_m = __fmaf_rn(d8[i], (float) (dot2 * m[i]), sumf_m);
     }
     const float2 dm4f = __half22float2(dm4);
-    return dm4f.x * sumf_d - dm4f.y * sumf_m;
+    return __fmaf_rn(dm4f.x, sumf_d, -(dm4f.y * sumf_m));
 }
 
 __device__ __forceinline__ float q4_q8_dot(const Q4KBlock* __restrict__ bq4,
@@ -648,7 +651,7 @@ __global__ void native_q4_k_mmvq_kernel(const Q4KBlock* __restrict__ w,
 
 // Exact pinned vec_dot_q6_K_q8_1: keep signed per-16-element scales,
 // signed-byte subtraction, DP4A order, and the float accumulation sequence.
-__device__ __forceinline__ float q6_q8_dot_impl(int vl, int vh, const int* __restrict__ u,
+__device__ __forceinline__ Prod q6_q8_dot_impl(int vl, int vh, const int* __restrict__ u,
                                               const int8_t* __restrict__ scales,
                                               float d, const float* __restrict__ d8) {
     float sumf = 0.0f;
@@ -658,12 +661,12 @@ __device__ __forceinline__ float q6_q8_dot_impl(int vl, int vh, const int* __res
         const int vil = (vl >> (4 * i)) & 0x0f0f0f0f;
         const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
         const int vi = __vsubss4(vil | vih, 0x20202020);
-        sumf += d8[i] * (STRATA_DP4A(vi, u[i], 0) * sc);
+        sumf = __fmaf_rn(d8[i], (float) (STRATA_DP4A(vi, u[i], 0) * sc), sumf);
     }
-    return d * sumf;
+    return Prod{d, sumf};
 }
 
-__device__ __forceinline__ float q6_q8_dot(const Q6KBlock* __restrict__ w,
+__device__ __forceinline__ auto q6_q8_dot(const Q6KBlock* __restrict__ w,
                                           const Q81Block* __restrict__ x, int iqs) {
     const int bq8_offset = 4 * (iqs / 16) + (iqs % 16) / 8;
     const int scale_offset = 8 * (iqs / 16) + (iqs % 16) / 4;
@@ -722,7 +725,7 @@ __global__ void native_q6_k_mmvq_kernel(const Q6KBlock* __restrict__ w,
 // The four 32-element formats use native two-byte loads and VDR=2. The affine
 // Q4_0/Q5_0 correction consumes the original-input sum stored in Q8_1, exactly
 // as the pinned CUDA dot does; a signed-integer code substitution would differ.
-__device__ __forceinline__ float small_q8_dot(const Q40Block* __restrict__ w,
+__device__ __forceinline__ Prod small_q8_dot(const Q40Block* __restrict__ w,
                                              const Q81Block* __restrict__ x, int iqs) {
     int sumi = 0;
 #pragma unroll
@@ -735,10 +738,10 @@ __device__ __forceinline__ float small_q8_dot(const Q40Block* __restrict__ w,
     }
     const float2 ds = __half22float2(x->ds);
     const float d = w->d;
-    return d * (sumi * ds.x - 4 * ds.y);
+    return Prod{d, sumi * ds.x - 4 * ds.y};
 }
 
-__device__ __forceinline__ float small_q8_dot(const Q50Block* __restrict__ w,
+__device__ __forceinline__ Prod small_q8_dot(const Q50Block* __restrict__ w,
                                              const Q81Block* __restrict__ x, int iqs) {
     int sumi = 0;
 #pragma unroll
@@ -760,10 +763,10 @@ __device__ __forceinline__ float small_q8_dot(const Q50Block* __restrict__ w,
     }
     const float2 ds = __half22float2(x->ds);
     const float d = w->d;
-    return d * (sumi * ds.x - 8 * ds.y);
+    return Prod{d, sumi * ds.x - 8 * ds.y};
 }
 
-__device__ __forceinline__ float small_q8_dot(const Q80Block* __restrict__ w,
+__device__ __forceinline__ Prod small_q8_dot(const Q80Block* __restrict__ w,
                                              const Q81Block* __restrict__ x, int iqs) {
     int sumi = 0;
 #pragma unroll
@@ -774,10 +777,10 @@ __device__ __forceinline__ float small_q8_dot(const Q80Block* __restrict__ w,
     }
     const float d0 = w->d;
     const float d1 = __low2float(x->ds);
-    return d0 * d1 * float(sumi);
+    return Prod{d0 * d1, float(sumi)};
 }
 
-__device__ __forceinline__ float small_q8_dot(const IQ4NLBlock* __restrict__ w,
+__device__ __forceinline__ Prod small_q8_dot(const IQ4NLBlock* __restrict__ w,
                                              const Q81Block* __restrict__ x, int iqs) {
     const int* q8 = reinterpret_cast<const int*>(x->qs) + iqs;
     int sumi = 0;
@@ -788,7 +791,7 @@ __device__ __forceinline__ float small_q8_dot(const IQ4NLBlock* __restrict__ w,
         sumi = STRATA_DP4A(v.y, q8[i + 4], sumi);
     }
     const float d = __half2float(w->d) * __low2float(x->ds);
-    return d * sumi;
+    return Prod{d, (float) sumi};
 }
 
 // QI=4 for Q4_0/Q5_0/IQ4_NL and QI=8 for Q8_0. With VDR=2 this preserves
@@ -948,7 +951,7 @@ struct Q20Traits {
         }
         return r;
     }
-    __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
+    __device__ static Prod apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
         const Q81Block* chunk = x + iqs;
         const int* q8 = reinterpret_cast<const int*>(chunk->qs);
         int sumi = 0;
@@ -958,7 +961,7 @@ struct Q20Traits {
             sumi = STRATA_DP4A(q8[j * 2 + 1], r.qy[j], sumi);
         }
         const float d8 = __low2float(chunk->ds);
-        return r.d2 * d8 * sumi;
+        return Prod{r.d2 * d8, (float) sumi};
     }
 };
 struct Q3KTraits {
@@ -976,7 +979,7 @@ struct Q3KTraits {
         r.scales = w->scales;
         return r;
     }
-    __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
+    __device__ static auto apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
         int u[4];
         float d8[4];
 #pragma unroll
@@ -1003,7 +1006,7 @@ struct Q6KTraits {
         r.d = w->d;
         return r;
     }
-    __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
+    __device__ static auto apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
         int u[2];
         float d8[2];
 #pragma unroll
@@ -1027,7 +1030,7 @@ struct IQ4XSTraits {
         r.dw = __half2float(w->d);
         return r;
     }
-    __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
+    __device__ static Prod apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
         int sumi = 0;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -1038,7 +1041,7 @@ struct IQ4XSTraits {
         }
         sumi *= r.ls - 32;
         const float d = r.dw * __low2float(x[iqs / 4].ds);
-        return d * sumi;
+        return Prod{d, (float) sumi};
     }
 };
 // The four 32-element formats: `load` decodes the two 32-bit weight chunks and block scale once per (row, block),
@@ -1063,7 +1066,7 @@ struct SmallTraits<Q40Block, 4> {
         r.d = w->d;
         return r;
     }
-    __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
+    __device__ static Prod apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
         int sumi = 0;
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
@@ -1071,7 +1074,7 @@ struct SmallTraits<Q40Block, 4> {
             sumi = STRATA_DP4A(r.vi1[i], reinterpret_cast<const int*>(x->qs)[iqs + i + 4], sumi);
         }
         const float2 ds = __half22float2(x->ds);
-        return r.d * (sumi * ds.x - 4 * ds.y);
+        return Prod{r.d, sumi * ds.x - 4 * ds.y};
     }
 };
 
@@ -1104,7 +1107,7 @@ struct SmallTraits<Q50Block, 4> {
         r.d = w->d;
         return r;
     }
-    __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
+    __device__ static Prod apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
         int sumi = 0;
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
@@ -1112,7 +1115,7 @@ struct SmallTraits<Q50Block, 4> {
             sumi = STRATA_DP4A(r.vi1[i], reinterpret_cast<const int*>(x->qs)[iqs + i + 4], sumi);
         }
         const float2 ds = __half22float2(x->ds);
-        return r.d * (sumi * ds.x - 8 * ds.y);
+        return Prod{r.d, sumi * ds.x - 8 * ds.y};
     }
 };
 
@@ -1129,7 +1132,7 @@ struct SmallTraits<Q80Block, 8> {
         r.d0 = w->d;
         return r;
     }
-    __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
+    __device__ static Prod apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
         int sumi = 0;
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
@@ -1137,9 +1140,32 @@ struct SmallTraits<Q80Block, 8> {
             sumi = STRATA_DP4A(r.v[i], u, sumi);
         }
         const float d1 = __low2float(x->ds);
-        return r.d0 * d1 * float(sumi);
+        return Prod{r.d0 * d1, float(sumi)};
     }
+#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP)
+    __device__ static int dot(const W& r, const Q81Block* __restrict__ x, int iqs) {
+        const int* u = reinterpret_cast<const int*>(x->qs) + iqs;
+        return STRATA_DP4A(r.v[1], u[1], STRATA_DP4A(r.v[0], u[0], 0));
+    }
+#endif
 };
+#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(STRATA_Q80_SUM8)
+// [claude 12-23] Q8_0 in the selected shapes: the 32 products of a block summed as integers over its four lanes, one conversion a block, a chain over
+// the blocks k = b, b + 8, ... for each place b = lane / 4, then ((0+1)+(2+3)) + ((4+5)+(6+7)) - the order q80_wmma.cuh's matrix-core kernel takes, at
+// every column count and in every form of the product (-DSTRATA_Q80_SUM8: the order before, 8 values a conversion)
+#define STRATA_Q80_SUM32 1
+__device__ __forceinline__ float q80s_acc(float acc, int s, float d) {
+    s += __builtin_amdgcn_update_dpp(0, s, 0x161, 0xf, 0xf, false);
+    s += __builtin_amdgcn_update_dpp(0, s, 0x162, 0xf, 0xf, false);
+    return __fmaf_rn(d, (float) s, acc);
+}
+__device__ __forceinline__ float q80s_tree(float v) {   // every lane ends with the sum
+    v += __shfl_xor_sync(0xffffffffu, v, 4, 32);
+    v += __shfl_xor_sync(0xffffffffu, v, 8, 32);
+    v += __shfl_xor_sync(0xffffffffu, v, 16, 32);
+    return v;
+}
+#endif
 
 #if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
 // [claude] q4split-20261207 (not compiled into the Flash-Next shape): the split-load GEMV body.  A wave issues ALL of its
@@ -1173,7 +1199,7 @@ struct Q80SplitF {
         r.dh = *reinterpret_cast<const unsigned short*>(&w->d);
         return r;
     }
-    __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
+    __device__ static auto apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
         typename Base::W b;
         b.v[0] = r.v[0];
         b.v[1] = r.v[1];
@@ -1208,6 +1234,26 @@ __device__ __forceinline__ void split_load(SplitW<F, BPR>& r, const typename F::
 template<typename F, int NC, int BPR>
 __device__ __forceinline__ void split_apply(const SplitW<F, BPR>& r, const Q81Block* __restrict__ x, int x_stride, int lane,
                                             float (&tmp)[NC][WARPS]) {
+#if defined(STRATA_Q80_SUM32)
+    if constexpr (std::is_same_v<F, SmallTraits<Q80Block, 8>>) {   // the chain in tmp[j][0]; q80s_tree finishes it
+#pragma unroll
+        for (int it = 0; it < SplitW<F, BPR>::IT; ++it)
+#pragma unroll
+            for (int g = 0; g < WARPS; ++g)
+                if (split_has<F, BPR>(g, it)) {
+                    const int tid = lane + g * WARP, kqs = F::kqs(tid), kbx = tid / F::T + it * F::BPI;
+                    typename F::W b;
+                    b.v[0] = r.w[g][it].v[0]; b.v[1] = r.w[g][it].v[1];
+                    const float d0 = __half2float(__ushort_as_half(r.w[g][it].dh));
+#pragma unroll
+                    for (int j = 0; j < NC; ++j) {
+                        const Q81Block* xb = x + std::size_t(j) * x_stride + kbx;
+                        tmp[j][0] = q80s_acc(tmp[j][0], F::dot(b, xb, kqs), __low2float(xb->ds) * d0);
+                    }
+                }
+        return;
+    }
+#endif
 #pragma unroll
     for (int g = 0; g < WARPS; ++g) {
         const int tid = lane + g * WARP;
@@ -1238,7 +1284,7 @@ struct SmallTraits<IQ4NLBlock, 4> {
         r.dw = __half2float(w->d);
         return r;
     }
-    __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
+    __device__ static Prod apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
         const int* q8 = reinterpret_cast<const int*>(x->qs) + iqs;
         int sumi = 0;
 #pragma unroll
@@ -1247,7 +1293,7 @@ struct SmallTraits<IQ4NLBlock, 4> {
             sumi = STRATA_DP4A(r.v[i].y, q8[i + 4], sumi);
         }
         const float d = r.dw * __low2float(x->ds);
-        return d * sumi;
+        return Prod{d, (float) sumi};
     }
 };
 
@@ -1440,16 +1486,16 @@ template<> struct B6X<Q6KTraits> {
         r.d = t.d;
         return r;
     }
-    __device__ static float dot(const W& w, const X& x) {   // q6_q8_dot_impl, the scales already in registers
+    __device__ static Prod dot(const W& w, const X& x) {   // q6_q8_dot_impl, the scales already in registers
         float sumf = 0.0f;
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
             const int vil = (w.vl >> (4 * i)) & 0x0f0f0f0f;
             const int vih = ((w.vh >> (4 * i)) << 4) & 0x30303030;
             const int vi = __vsubss4(vil | vih, 0x20202020);
-            sumf += x.d8[i] * (STRATA_DP4A(vi, x.u[i], 0) * w.sc[i]);
+            sumf = __fmaf_rn(x.d8[i], (float) (STRATA_DP4A(vi, x.u[i], 0) * w.sc[i]), sumf);
         }
-        return w.d * sumf;
+        return Prod{w.d, sumf};
     }
 };
 template<typename T, int KIND> struct B6XK {   // Q4_K (KIND 4) and Q5_K (KIND 5): the same activation fragment
@@ -1493,7 +1539,7 @@ template<> struct B6X<IQ4XSTraits> {
         return r;
     }
     __device__ static W wload(const IQ4XSBlock* __restrict__ w, int iqs) { return IQ4XSTraits::load(w, iqs); }
-    __device__ static float dot(const W& w, const X& x) {   // IQ4XSTraits::apply
+    __device__ static Prod dot(const W& w, const X& x) {   // IQ4XSTraits::apply
         int sumi = 0;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -1502,7 +1548,7 @@ template<> struct B6X<IQ4XSTraits> {
         }
         sumi *= w.ls - 32;
         const float d = w.dw * x.dx;
-        return d * sumi;
+        return Prod{d, (float) sumi};
     }
 };
 
@@ -1828,7 +1874,7 @@ struct IlQ3K {
         for (int c = 0; c < NC; ++c) {
             float sumf = 0.0f;
 #pragma unroll
-            for (int i = 0; i < 4; ++i) sumf += d8[i][c] * (STRATA_DP4A(vi[i], u[i][c], 0) * sc[i]);
+            for (int i = 0; i < 4; ++i) sumf = __fmaf_rn(d8[i][c], (float) (STRATA_DP4A(vi[i], u[i][c], 0) * sc[i]), sumf);
             out[c] = r.d * sumf;
         }
     }
@@ -1989,6 +2035,12 @@ void validate_shape(int n_in, int ncols, int block_elems = Q8K) {
     }
     if (ncols < 1 || ncols > MAX_NCOLS) throw std::invalid_argument("native MMVQ requires 1 <= ncols <= 8");
 }
+// the rows of a quantize (one vector of ncols * n_in elements: any count) - a batch window's, up to 32
+#if STRATA_W16
+void validate_rows(int n_in, int ncols) { validate_shape(n_in, ncols > MAX_NCOLS && ncols <= 32 ? MAX_NCOLS : ncols); }
+#else
+#define validate_rows validate_shape   // flash_next: the very same calls (its build stays byte-identical)
+#endif
 void validate_pointer(const void* p) {
     if (!p || reinterpret_cast<std::uintptr_t>(p) % 4 != 0) {
         throw std::invalid_argument("native MMVQ requires non-null 4-byte aligned device pointers");
@@ -2086,6 +2138,19 @@ __global__ void native_mmvq_wave_exact_kernel(const typename F::Block* __restric
     const int blocks_per_row = n_in / F::DIV;
     const int x_stride = n_in / Q8K;
     float tmp[NCOLS][WARPS] = {};
+#if defined(STRATA_Q80_SUM32)
+    if constexpr (std::is_same_v<F, SmallTraits<Q80Block, 8>>) {
+        const int kqs = F::kqs(lane);
+        for (int kbx = lane / 4; kbx < blocks_per_row; kbx += 8) {
+            const typename F::W wv = F::load(w + std::size_t(row) * blocks_per_row + kbx, kqs);
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) {
+                const Q81Block* xb = x + std::size_t(j) * x_stride + kbx;
+                tmp[j][0] = q80s_acc(tmp[j][0], F::dot(wv, xb, kqs), __low2float(xb->ds) * wv.d0);
+            }
+        }
+    } else
+#endif
 #pragma unroll
     for (int g = 0; g < WARPS; ++g) {
         const int tid = lane + g * WARP;
@@ -2099,6 +2164,13 @@ __global__ void native_mmvq_wave_exact_kernel(const typename F::Block* __restric
     }
 #pragma unroll
     for (int j = 0; j < NCOLS; ++j) {
+#if defined(STRATA_Q80_SUM32)
+        if constexpr (std::is_same_v<F, SmallTraits<Q80Block, 8>>) {
+            const float v = q80s_tree(tmp[j][0]);
+            if (lane == 0) y[std::size_t(j) * n_out + row] = v;
+            continue;
+        }
+#endif
         float v = tmp[j][0];
 #pragma unroll
         for (int g = 1; g < WARPS; ++g) v += tmp[j][g];
@@ -2124,6 +2196,13 @@ __global__ void native_mmvq_wave_split_kernel(const typename F::Block* __restric
     split_apply<F, NCOLS, BPR>(r, x, x_stride, lane, tmp);
 #pragma unroll
     for (int j = 0; j < NCOLS; ++j) {
+#if defined(STRATA_Q80_SUM32)
+        if constexpr (std::is_same_v<F, SmallTraits<Q80Block, 8>>) {
+            const float v = q80s_tree(tmp[j][0]);
+            if (lane == 0) y[std::size_t(j) * n_out + row] = v;
+            continue;
+        }
+#endif
         float v = tmp[j][0];
 #pragma unroll
         for (int g = 1; g < WARPS; ++g) v += tmp[j][g];
@@ -2166,7 +2245,11 @@ void wave_launch_n(const void* weights, const void* x_q8_1, float* y, int n_in, 
         return;
     }
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+#if defined(STRATA_Q80_SUM32)
+    if (g_wave_exact || std::is_same_v<F, SmallTraits<Q80Block, 8>>) {
+#else
     if (g_wave_exact) {
+#endif
 #if defined(STRATA_Q4_SPLIT_BODY)
         if (wave_split_launch<F, NCOLS>(w, x, y, n_in, n_out, blocks, s)) return;
 #endif
@@ -2217,6 +2300,13 @@ void small_mmvq(const void* weights, const void* x_q8_1, float* y,
     validate_pointer(y);
     validate_stream(stream);
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+#if defined(STRATA_Q80_SUM32)
+    if constexpr (std::is_same_v<Weight, Q80Block>) {   // one order for every shape: the wave kernels only
+        wave_launch<SmallTraits<Weight, Qi>>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
+        launch_check();
+        return;
+    }
+#endif
     // gfx1100 screen: short output matrices lose occupancy with one wave/row;
     // 6144-wide projections were tied. Keep their existing layout in mode 2.
     // Selection depends only on shape, never on the number of verify tokens.
@@ -2581,6 +2671,16 @@ bool q6_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in,
 } // namespace
 
 bool native_q8_0_packed_enabled() {
+#if defined(STRATA_Q80_SUM32)
+    // this build sums a Q8_0 row in 32-value blocks; the packed kernel sums 8, so its last bit would depend on how many rows share a launch
+    static const bool said = [] {
+        const char* v = std::getenv("STRATA_Q8_PACKED");
+        if (v && v[0] == '1') std::fprintf(stderr, "strata: STRATA_Q8_PACKED is not available in this build (it would round differently)\n");
+        return true;
+    }();
+    (void) said;
+    return q8_sm60_on();
+#endif
     static const bool enabled = [] {
         const char* v = std::getenv("STRATA_Q8_PACKED");
         return v && v[0] == '1' && v[1] == '\0';
@@ -2797,12 +2897,12 @@ void native_mmvq_set_b6_rows(int mode) { g_b6_rows = mode; }
 int native_mmvq_b6_rows() { return b6_rows_mode(); }
 
 std::size_t native_q8_1_bytes(int n_in, int ncols) {
-    validate_shape(n_in, ncols);
+    validate_rows(n_in, ncols);
     return std::size_t(ncols) * std::size_t(n_in / Q8K) * sizeof(Q81Block);
 }
 
 void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, void* stream) {
-    validate_shape(n_in, ncols);
+    validate_rows(n_in, ncols);
     validate_pointer(x);
     validate_pointer(x_q8_1);
     validate_stream(stream);
@@ -2817,7 +2917,7 @@ void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, voi
 
 void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_1,
                                  int n_in, int ncols, void* stream) {
-    validate_shape(n_in, ncols);
+    validate_rows(n_in, ncols);
     validate_pointer(gate);
     validate_pointer(up);
     validate_pointer(x_q8_1);
@@ -3190,6 +3290,9 @@ void q8_0_pair_launch(const Q80Block* w1, const Q80Block* w2, const Q81Block* x,
 
 bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2,
                       int n_in, int n_out, int ncols, void* stream) {
+#if defined(STRATA_Q80_SUM32)
+    return false;   // (that kernel's order; two calls)
+#endif
     using F = SmallTraits<Q80Block, 8>;
     // only where both calls would run native_mmvq_multi_kernel<F, ncols, WARPS, 1> (exact layout, not packed)
     if (ggml_type != 8 || !g_multi_exact || ncols < 2 || ncols > 8 || n_out <= 0 || n_in <= 0 || n_in % 32 != 0 ||
@@ -3283,6 +3386,14 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream) {
 #if STRATA_W16
+    // [claude 12-23] 17..32 columns in one pass over the weights (kq_wmma.cuh: every column's bits as at any other count)
+    if (ncols > MAX_NCOLS && ncols <= 32 && rdna_q6k_enabled() &&
+        ((ggml_type == 14 && rdna_q6k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) ||
+#if defined(STRATA_Q80_SUM32)
+         (ggml_type == 8 && !q8_packed_registry().count(weights) &&
+          q80w::launch(weights, (const MkMat*) nullptr, x_q8_1, y, n_in, n_out, ncols, static_cast<cudaStream_t>(stream))) ||
+#endif
+         ((ggml_type == 12 || ggml_type == 13 || ggml_type == 23) && rdna_kq_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream)))) return;
     if (ncols > MAX_NCOLS) {   // [claude 12-15] W32: 17..32-column windows in 16-column launches (each column as before)
         for (int c0 = 0; c0 < ncols; c0 += MAX_NCOLS)
             native_mmvq(ggml_type, weights, (const uint8_t*) x_q8_1 + (size_t) c0 * (size_t) (n_in / 32) * 36, y + (size_t) c0 * (size_t) n_out,
@@ -3659,7 +3770,11 @@ void native_mmvq_il_tune(int) {}
 
 bool rdna_mmvq_pair(int type, const void* w1, const void* w2, const void* xq, float* y1, float* y2, int n_in,
                     int n_out1, int n_out2, int ncols, void* stream) {
+#if __has_include("strata/core/geometry_selected.hpp")   // [claude 12-24] on (13.60 -> 13.45 ms a window at 16 streams; the matrix-core kernel takes both in one launch)
+    static const bool on = [] { const char* v = std::getenv("STRATA_RDNA_PAIR"); return v == nullptr || v[0] != '0'; }();
+#else
     static const bool on = [] { const char* v = std::getenv("STRATA_RDNA_PAIR"); return v != nullptr && v[0] == '1'; }();
+#endif
     if (!on || !rdna_q6k_enabled() || !w1 || !w2 || !xq || !y1 || !y2) return false;
     // only where each matrix's own native_mmvq call would take these same rdna kernels
     switch (type) {
@@ -3698,6 +3813,19 @@ __device__ __forceinline__ void q4s_row(const Q80Block* __restrict__ wr, const Q
             split_apply<Q4sF, NC, BPR>(r, x, x_stride, lane, tmp);
         }
     } else {
+#if defined(STRATA_Q80_SUM32)
+    if constexpr (std::is_same_v<Q4sF, SmallTraits<Q80Block, 8>>) {
+        const int kqs = Q4sF::kqs(lane);
+        for (int kbx = lane / 4; kbx < bpr; kbx += 8) {
+            const typename Q4sF::W wv = Q4sF::load(wr + kbx, kqs);
+#pragma unroll
+            for (int j = 0; j < NC; ++j) {
+                const Q81Block* xb = x + std::size_t(j) * x_stride + kbx;
+                tmp[j][0] = q80s_acc(tmp[j][0], Q4sF::dot(wv, xb, kqs), __low2float(xb->ds) * wv.d0);
+            }
+        }
+    } else
+#endif
 #pragma unroll
     for (int g = 0; g < WARPS; ++g) {
         const int tid = lane + g * WARP;
@@ -3711,6 +3839,10 @@ __device__ __forceinline__ void q4s_row(const Q80Block* __restrict__ wr, const Q
     }
 #pragma unroll
     for (int j = 0; j < NC; ++j) {
+#if defined(STRATA_Q80_SUM32)
+        v[j] = q80s_tree(tmp[j][0]);
+        continue;
+#endif
         float s = tmp[j][0];
 #pragma unroll
         for (int g = 1; g < WARPS; ++g) s += tmp[j][g];
@@ -3929,9 +4061,7 @@ __global__ void __launch_bounds__(256) q4_route_shared_kernel(const float* __res
         // [claude] q4split (SPLIT): the down tile's weights are loaded before it waits for the gate/up tiles
         SplitW<Q4sF, 16> wpre;
         if constexpr (SPLIT) split_load<Q4sF, 16>(wpre, static_cast<const Q80Block*>(j.wd) + std::size_t((t - NC - sgu) * 8 + (tid >> 5)) * (j.n_ff / Q8K), tid & 31);
-        if (tid == 0)
-            while (__hip_atomic_load(&c->gu, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < unsigned(sgu))
-                __builtin_amdgcn_s_sleep(1);
+        wave_wait_ge<false>(&c->gu, unsigned(sgu));
         __syncthreads();
         __threadfence();   // every wave: h (and g) as the gate/up tiles wrote them
         q4s_down_body<NC, SPLIT>(t - NC - sgu, static_cast<const Q80Block*>(j.wd), j.h, j.g, j.out, j.n_embd, j.n_ff, j.scale ? 1 : 0,
@@ -3955,6 +4085,13 @@ bool q4_shared_q80(int ncols, const void* xq, const void* wg, const void* wu, co
                    float* out, int n_embd, int n_ff, bool scale, const float* xf, const uint16_t* wgi, void* stream) {
     static const bool on = [] { const char* v = std::getenv("STRATA_Q4_SHEXP"); return v == nullptr || v[0] != '0'; }();
     if (!on || ncols < 1 || ncols > (STRATA_W16 ? 16 : 8) || n_ff != 512 || n_embd % 1024 != 0) return false;
+#if defined(STRATA_Q80_SUM32)
+    // [claude 12-23] from 9 rows the five launches on matrix cores (q80_wmma.cuh, the same bits) beat the two dot launches: 16 rows 15.20 -> 14.82 ms a window
+    // [claude 12-25] and at 8 rows (2 streams): 9.04 -> 8.82 ms a window (d1138); a lone stream's narrower windows keep the two dot launches,
+    // and so does a call that rides in the top-k + plan launch (one card).  STRATA_Q4_SHEXP_ROWS: the most rows of the two launches
+    static const int most = [] { const char* v = std::getenv("STRATA_Q4_SHEXP_ROWS"); return v ? std::atoi(v) : 7; }();
+    if (ncols > (t_q4s_capture ? 8 : most) && q80w::on()) return false;
+#endif
     if (out == nullptr) return true;   // the query form: applicable, nothing launched
     if (!xq || !wg || !wu || !wd || !h || (scale && (!g || !xf || !wgi)) || !stream) return false;
     if (!scale) xf = nullptr, wgi = nullptr;
@@ -4054,8 +4191,7 @@ void q4_shared_flush(void* stream) {
 #endif
 #undef Q4SF
         default:
-            std::fprintf(stderr, "q4_shared_flush: %d columns\n", j.nc);   // never silently skip the shared expert again
-            std::exit(1);
+            strata::kernels::launch_failed("q4_shared_flush: %d columns\n", j.nc);   // never silently skip the shared expert again
     }
     launch_check();
 }
@@ -4087,6 +4223,19 @@ __global__ void q4f_wave_exact_pair_kernel(const Q80Block* __restrict__ w1, cons
         split_load<F, BPR>(r, w + std::size_t(row) * blocks_per_row, lane);
         split_apply<F, NCOLS, BPR>(r, x, x_stride, lane, tmp);
     } else {
+#if defined(STRATA_Q80_SUM32)
+    if constexpr (std::is_same_v<F, SmallTraits<Q80Block, 8>>) {
+        const int kqs = F::kqs(lane);
+        for (int kbx = lane / 4; kbx < blocks_per_row; kbx += 8) {
+            const typename F::W wv = F::load(w + std::size_t(row) * blocks_per_row + kbx, kqs);
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) {
+                const Q81Block* xb = x + std::size_t(j) * x_stride + kbx;
+                tmp[j][0] = q80s_acc(tmp[j][0], F::dot(wv, xb, kqs), __low2float(xb->ds) * wv.d0);
+            }
+        }
+    } else
+#endif
 #pragma unroll
     for (int g = 0; g < WARPS; ++g) {
         const int tid = lane + g * WARP;
@@ -4101,6 +4250,13 @@ __global__ void q4f_wave_exact_pair_kernel(const Q80Block* __restrict__ w1, cons
     }
 #pragma unroll
     for (int j = 0; j < NCOLS; ++j) {
+#if defined(STRATA_Q80_SUM32)
+        if constexpr (std::is_same_v<F, SmallTraits<Q80Block, 8>>) {
+            const float v = q80s_tree(tmp[j][0]);
+            if (lane == 0) y[std::size_t(j) * n_out + row] = v;
+            continue;
+        }
+#endif
         float v = tmp[j][0];
 #pragma unroll
         for (int g = 1; g < WARPS; ++g) v += tmp[j][g];

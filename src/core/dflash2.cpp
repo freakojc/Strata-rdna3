@@ -5,6 +5,7 @@
 
 #include "strata/core/native_head.hpp"
 #include "strata/core/on_device.hpp"
+#include "strata/core/record.hpp"
 #include "strata/core/weights.hpp"
 #include "strata/kernels/dflash2.hpp"
 #include "strata/kernels/elementwise.hpp"
@@ -83,10 +84,22 @@ Dflash2Drafter::~Dflash2Drafter() {
 #if __has_include("strata/core/geometry_selected.hpp")
     if (shared_) {   // [claude ms-20261214] a clone (clone_from): its staging, RoPE tables, host buffers, streams and events only
         fr(d_meta_); fr(rt_ctx_); fr(rt_blk_);
+        if (wide_) {   // [claude 12-23] set_wide's own buffers (xq_ and logits_ lie in the caller's block), and its place in the batched round
+            leave_batch();
+            fr(hsel_); fr(topval_); fr(toptok_); fr(topscratch_);
+            fr(xqp_); fr(xdp_); fr(xqc_); fr(xdc_); fr(fcy_); fr(hctx_); fr(kc_); fr(vc_); fr(h_); fr(xn_); fr(xc_); fr(dyn_); fr(q_); fr(qn_); fr(k_); fr(v_);
+            fr(kblk_); fr(ao_); fr(o_); fr(gate_); fr(up_); fr(mlp_); fr(part_); fr(fn_);
+            if (fused_) { fr(xqp2_); fr(xdp2_); fr(fcnt_); }
+        }
         if (h_meta_) cudaFreeHost(h_meta_);
         if (h_out_) cudaFreeHost(h_out_);
+#if defined(STRATA_USE_HIP)
+        cs_ = cs2_ = nullptr;   // [claude 12-23] all clones share one pair: the last owner destroys it
+        own_streams_.reset();
+#else
         if (cs_) cudaStreamDestroy(cs_);
         if (cs2_) cudaStreamDestroy(cs2_);
+#endif
         if (ev_fork_) cudaEventDestroy(ev_fork_);
         if (ev_join_) cudaEventDestroy(ev_join_);
         for (cudaEvent_t e : ev_ctx_) if (e) cudaEventDestroy(e);
@@ -370,8 +383,9 @@ bool Dflash2Drafter::bind_raw(EmbedFn embed, const void* head_w, int head_type, 
         cudaMemcpy(dvocab_, vocab.data(), vocab.size() * 4, cudaMemcpyHostToDevice);
     }
     if ((n_dvocab_ + kernels::kDf2TopBlocks - 1) / kernels::kDf2TopBlocks > 4096) { err = "dflash2: the head has too many rows for the top-k"; return false; }
+    const bool had_logits = logits_ != nullptr;
     if (!logits_ && cudaMalloc((void**) &logits_, (size_t) kDrafts * (size_t) n_dvocab_ * 4) != cudaSuccess) { err = "dflash2: the draft logits do not fit"; return false; }
-    vram_ += (uint64_t) kDrafts * (uint64_t) n_dvocab_ * 4;
+    if (!had_logits) vram_ += (uint64_t) kDrafts * (uint64_t) n_dvocab_ * 4;   // (bind() counted the ones it made for the whole head)
     bound_ = true;
     return true;
 }
@@ -721,7 +735,7 @@ bool Dflash2Drafter::capture(int n, const float* taps, std::string& err) {
 #endif
     if (DF2_EXEC[n]) return true;
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "dflash2: begin capture"; return false; }
-    kernels::copy_i32_from_mapped(d_meta_, m_meta_, 32, cs_);
+    bool ok = recorded("dflash2", err, [&] { kernels::copy_i32_from_mapped(d_meta_, m_meta_, 32, cs_); return true; });
     // the context update (fc, the keys and values) and the block's front run side by side: they meet before each layer's attention
     // measured: -0.3 ms a round on an RTX 3060, +0.0..0.7 on a Strix Halo (gfx1151), so the HIP builds keep one stream (STRATA_DF2_FORK=1 / 0 overrides)
 #if defined(STRATA_USE_HIP)
@@ -735,7 +749,7 @@ bool Dflash2Drafter::capture(int n, const float* taps, std::string& err) {
         cudaEventRecord(ev_fork_, cs_);
         cudaStreamWaitEvent(cs2_, ev_fork_, 0);
     }
-    bool ok = record_context(taps, n, fork_ ? cs2_ : cs_, err);
+    if (ok) ok = record_context(taps, n, fork_ ? cs2_ : cs_, err);
     if (fork_) cudaEventRecord(ev_join_, cs2_);
     if (ok) ok = record_block(cs_, err);
     if (fork_) cudaStreamWaitEvent(cs_, ev_join_, 0);
@@ -1309,15 +1323,29 @@ bool Dflash2Drafter::clone_from(const Dflash2Drafter& parent, uint8_t* ring_mem,
 #if defined(STRATA_USE_HIP) && __has_include("strata/core/geometry_selected.hpp")
     // [claude 12-18] the slot clones (the batched rounds run on slot 0's stream) honour STRATA_DF2_PRIO=1 like the parent: the round
     // runs beside the verifier's async batch commit on this card (0.70 ms of GPU work that slowed the round by ~0.3 ms)
-    if (df2_prio_hi() != 0 ? (hipStreamCreateWithPriority(&cs_, hipStreamNonBlocking, df2_prio_hi()) != cudaSuccess ||
-                              hipStreamCreateWithPriority(&cs2_, hipStreamNonBlocking, df2_prio_hi()) != cudaSuccess)
-                           : (cudaStreamCreateWithFlags(&cs_, cudaStreamNonBlocking) != cudaSuccess || cudaStreamCreateWithFlags(&cs2_, cudaStreamNonBlocking) != cudaSuccess)) {
+    // [claude 12-23] ONE stream pair for all clones of a parent: a pair each (32 streams at 16 slots) filled HIP's whole high-priority
+    // pool - 7 of the head card's 15 compute queues, on 8 hardware slots - for work that runs on slot 0's stream anyway
+    if (!parent.clone_streams_) {
+        auto sp = std::make_shared<CloneStreams>();
+        const int pr = df2_prio_hi();
+        if (pr != 0 ? (hipStreamCreateWithPriority(&sp->a, hipStreamNonBlocking, pr) != cudaSuccess ||
+                       hipStreamCreateWithPriority(&sp->b, hipStreamNonBlocking, pr) != cudaSuccess)
+                    : (cudaStreamCreateWithFlags(&sp->a, cudaStreamNonBlocking) != cudaSuccess ||
+                       cudaStreamCreateWithFlags(&sp->b, cudaStreamNonBlocking) != cudaSuccess)) {
+            err = "dflash2: stream";
+            return false;
+        }
+        parent.clone_streams_ = std::move(sp);
+    }
+    own_streams_ = parent.clone_streams_;
+    cs_ = own_streams_->a;
+    cs2_ = own_streams_->b;
 #else
     if (cudaStreamCreateWithFlags(&cs_, cudaStreamNonBlocking) != cudaSuccess || cudaStreamCreateWithFlags(&cs2_, cudaStreamNonBlocking) != cudaSuccess) {
-#endif
         err = "dflash2: stream";
         return false;
     }
+#endif
     if (cudaEventCreateWithFlags(&ev_fork_, cudaEventDisableTiming) != cudaSuccess || cudaEventCreateWithFlags(&ev_join_, cudaEventDisableTiming) != cudaSuccess) {
         err = "dflash2: events";
         return false;
@@ -1362,11 +1390,15 @@ bool Dflash2Drafter::round_stage(const float* taps, int n_new, int64_t pos0, int
     if (n_full_ > 0 && high(anchor)) last_high_ = pos0 + n_new;
     use_full_ = n_full_ > 0 && last_high_ >= 0 && last_high_ + kHighWindow > pos0 + n_new;
     if (use_full_) ++full_rounds;
+#if __has_include("strata/core/geometry_selected.hpp")
+    graph_taps_ = taps;   // [claude 12-22] this slot's own round graph is captured where it is launched (round_launch): a batched round has no use for it
+#else
     if (!DF2_EXEC[n_new]) {
         for (int i = 0; i < 8; ++i) h_meta_[i] = (int32_t) (pos0 + i);
         if (!capture(n_new, taps, err)) return false;
         graph_taps_ = taps;
     }
+#endif
     const int64_t s = pos0 + n_new;
     if (check_ring_) {
         check_ring_ = false;
@@ -1385,6 +1417,10 @@ bool Dflash2Drafter::round_stage(const float* taps, int n_new, int64_t pos0, int
     eager = floor_ > 0 && floor_ > s - (int64_t) window_ + 1;
     if (eager) round_window_ = (int) std::max<int64_t>(1, s - floor_ + 1);
     h_meta_[18] = round_window_;   // [claude 12-15] the batched round's attention reads its window here
+#if __has_include("strata/core/geometry_selected.hpp")
+    static const int bwin = [] { const char* e = std::getenv("STRATA_DF2_BATCH_WINDOW"); return e ? std::atoi(e) : 0; }();   // [claude 12-24] measurement: a batched round looks back this far only
+    if (bwin > 0 && bwin < round_window_) h_meta_[18] = bwin;
+#endif
     return true;
 }
 
@@ -1396,6 +1432,9 @@ bool Dflash2Drafter::round_launch(cudaStream_t cs, int n_new, std::string& err) 
         round_window_ = window_;
         return ok;
     }
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (!DF2_EXEC[n_new] && !capture(n_new, graph_taps_, err)) return false;
+#endif
     if (cudaGraphLaunch(DF2_EXEC[n_new], cs) != cudaSuccess) { err = std::string("dflash2 draft: ") + cudaGetErrorString(cudaGetLastError()); return false; }
     return true;
 }
@@ -1422,12 +1461,46 @@ uint64_t Dflash2Drafter::wide_bytes(int64_t max_rows) const {   // the head's q8
 }
 
 struct Dflash2Drafter::Batch {
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude 12-22] any slot can be in a batched round: its index only names it (kMaxIdx), the row buffers bound how many draft at once
+    static constexpr int kMaxIdx = 32;
+    Dflash2Drafter* slot[kMaxIdx] = {};
+    // the block's graph knows positions only (blk[n]: n drafting slots, position j = ds[j]): what belongs to a slot - its position words and its
+    // rings' addresses - is staged per round, what it leaves for the head and the selector lies here by position
+    static constexpr int kBS = kernels::kDf2BatchSlots;   // [claude 12-23] up to 16 of them, while their rows fit the 64 of the buffers (one draft: 2 rows each)
+    static constexpr int kMetaWords = kBS * 32, kRowWords = kMetaWords + 8 * 2 * kBS * 2, kTabWords = kRowWords + 2 * 64;   ///< [position][32] words, then
+                                             ///< [layer][k kBS, v kBS] addresses, then every block row's position [64] and token [64]
+    int rows = kRows;                        ///< this round's block rows a slot: its rows lie at [position * rows ..) in hsel and gx, its drafts from + 1
+    size_t rowb = 0;                         ///< a q8_1 row's bytes
+    float* hsel_of(int i, int rank) const { return hsel + (size_t) (i * rows + 1) * (size_t) rank; }
+    uint8_t* gx_of(int i) const { return gx + (size_t) (i * rows + 1) * rowb; }
+    int32_t *h_tab = nullptr, *m_tab = nullptr, *d_tab = nullptr;
+    // [claude 12-23] the context pass over all slots' rows: [64] Df2CtxRow, [64] positions, [layer][k 8, v 8] ring addresses; the fc's wide input
+    static constexpr int kCtxWords = 64 * 4 + 64 + 8 * 2 * kBS * 2;
+    int32_t *hc_tab = nullptr, *mc_tab = nullptr, *dc_tab = nullptr;
+    uint8_t* xqc = nullptr;
+    float* xdc = nullptr;
+    uint8_t* gx = nullptr;                   ///< [position][rows] the head's q8_1 rows
+    float* hsel = nullptr;                   ///< [position][rows][rank] the selector's projection
+#else
     Dflash2Drafter* slot[8] = {};
+#endif
+#if __has_include("strata/core/geometry_selected.hpp")
+    cudaGraphExec_t blk[kBS + 1][5] = {};   ///< [slots][block rows / 2]
+#if defined(STRATA_USE_HIP) && !defined(_WIN32)
+    // [claude 12-24] the block as own packets (own_dispatch.hpp), by the stream it goes to (the first drafting slot's); a tape goes with its stream
+    std::unordered_map<cudaStream_t, std::unique_ptr<OwnDispatch>> od;
+    size_t blk_nodes[kBS + 1][5] = {};
+#endif
+#else
     cudaGraphExec_t blk[9] = {};
+#endif
     // [claude 12-18] STRATA_DF2_COMPACT (default on): the block over the drafting slots only - position j is slot sel[j]
     // (identity for the wide-index layout); one graph per drafting set (bit mask of wide indices)
     int sel[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+#if !__has_include("strata/core/geometry_selected.hpp")
     cudaGraphExec_t blkm[256] = {};
+#endif
     cudaStream_t cap = nullptr;
     bool alloc_ok = false;
     float *h = nullptr, *xn = nullptr, *fn = nullptr, *dyn = nullptr, *q = nullptr, *qn = nullptr, *k = nullptr, *v = nullptr, *kblk = nullptr;
@@ -1443,11 +1516,43 @@ struct Dflash2Drafter::Batch {
     uint8_t* hs_xq0 = nullptr;               ///< (other card) the same
     float* hs_lg0 = nullptr;                 ///< (other card) [group][kDrafts][R - row0]
     uint32_t* hs_scr0 = nullptr;             ///< (other card) [group] partials
+    uint32_t* hs_scr1 = nullptr;             ///< (this card) the same, by position
+    void* hs_ran = nullptr;                  ///< [claude 12-25] the other card's queue the round's half went to (null: no split round to look at)
+    int hs_late = 0;                         ///< rounds in a row in which a card waited in vain
     uint32_t *hs_cnt0 = nullptr, *hs_cnt1 = nullptr;
     size_t xqb = 0, partw = 0;               ///< a group's q8_1 bytes (256-aligned) and partial words
 };
+#if __has_include("strata/core/geometry_selected.hpp")
+void Dflash2Drafter::leave_batch() {   // [claude 12-23] (~Dflash2Drafter)
+    if (Batch* bt = batch_of(device_, false); bt != nullptr) {
+        for (Dflash2Drafter*& d : bt->slot) if (d == this) d = nullptr;
+#if defined(STRATA_USE_HIP) && !defined(_WIN32)
+        if (cs_ != nullptr && bt->od.count(cs_) != 0) { (void) cudaStreamSynchronize(cs_); bt->od.erase(cs_); }
+#endif
+    }
+}
+#endif
+#if __has_include("strata/core/geometry_selected.hpp")
+#define DF2_HEAD_WIDE(type, ...) kernels::df2_head_wide_t(type, __VA_ARGS__)   // [claude 12-23] Q8_0 or Q6_K
+#define DF2_HEAD_TAKES(type) kernels::df2_head_wide_takes(type)
+#define DF2_KD_PARAM , int kd   // [claude 12-23] the draft rows a round's head, top-k and selector run over
+#define DF2_KD_ARG , kd
+#define DF2_BR_PARAM , int block_rows   // [claude 12-23] rows a slot in the batched block (even, 2 .. kRows): the anchor + the drafts asked for
+#define DF2_BR_ARG , R
+#define DF2_BR block_rows
+#define DF2_KD kd
+#else
+#define DF2_HEAD_WIDE(type, ...) kernels::df2_head_wide(__VA_ARGS__)
+#define DF2_HEAD_TAKES(type) ((type) == 8)
+#define DF2_KD_PARAM
+#define DF2_KD_ARG
+#define DF2_BR_PARAM
+#define DF2_BR_ARG
+#define DF2_BR kRows
+#define DF2_KD kDrafts
+#endif
 bool Dflash2Drafter::set_wide(int idx, uint64_t stride, int64_t max_rows, std::string& err) {
-    if (!shared_ || head_type_ != 8 || hs_on_ || N_ % 64 != 0 || kRing <= 0) { err = "dflash2: the wide head needs a Q8_0 head on a clone"; return false; }
+    if (!shared_ || !DF2_HEAD_TAKES(head_type_) || hs_on_ || N_ % 64 != 0 || kRing <= 0) { err = "dflash2: the wide head needs a Q8_0 or Q6_K head on a clone"; return false; }
     if (n_dvocab_ > max_rows || n_full_ > max_rows || ring_bytes() + wide_bytes(max_rows) > stride) { err = "dflash2: the wide head's area does not fit the slot"; return false; }
     const OnDevice on_device(device_);
     uint8_t* area = reinterpret_cast<uint8_t*>(kring_[0]) + ring_bytes();
@@ -1481,7 +1586,11 @@ bool Dflash2Drafter::set_wide(int idx, uint64_t stride, int64_t max_rows, std::s
     wide_idx_ = idx;
     wide_stride_ = stride;
     wide_ = true;
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (idx >= 0 && idx < Batch::kMaxIdx) batch_of(device_, true)->slot[idx] = this;
+#else
     if (idx >= 0 && idx < 8) batch_of(device_, true)->slot[idx] = this;   // [claude 12-15] the batched round's slot table
+#endif
 #if __has_include("strata/core/geometry_selected.hpp")
     if (idx == 0 && !batch_alloc(batch_of(device_, true), err)) return false;   // [claude 12-19] at startup, not at the first round
 #endif
@@ -1542,6 +1651,12 @@ bool Dflash2Drafter::batch_alloc(Batch* bt, std::string& err) {
                     dev(&bt->q, RB * A) && dev(&bt->qn, RB * A) && dev(&bt->k, RB * KV) && dev(&bt->v, RB * KV) && dev(&bt->kblk, RB * KV) &&
                     dev(&bt->o, RB * N) && dev(&bt->gate, RB * I) && dev(&bt->up, RB * I) && dev(&bt->mlp, RB * N) && dev(&bt->rt, RB * 128) &&
                     dev(&bt->xq, RB * W + 4096) && dev(&bt->xq2, RB * W + 4096) && dev(&bt->xd, RB * W / 32 + 64) && dev(&bt->xd2, RB * W / 32 + 64) &&
+                    dev(&bt->gx, RB * (bt->rowb = N / 32 * 36)) && dev(&bt->hsel, RB * (size_t) c0->rank_) && dev(&bt->d_tab, (size_t) Batch::kTabWords) &&
+                    cudaHostAlloc((void**) &bt->h_tab, (size_t) Batch::kTabWords * 4, cudaHostAllocMapped) == cudaSuccess &&
+                    cudaHostAlloc((void**) &bt->hc_tab, (size_t) Batch::kCtxWords * 4, cudaHostAllocMapped) == cudaSuccess &&
+                    cudaHostGetDevicePointer((void**) &bt->mc_tab, bt->hc_tab, 0) == cudaSuccess && dev(&bt->dc_tab, (size_t) Batch::kCtxWords) &&
+                    dev(&bt->xqc, RB * c0->taps_.size() * N + 4096) && dev(&bt->xdc, RB * c0->taps_.size() * N / 32 + 64) &&
+                    cudaHostGetDevicePointer((void**) &bt->m_tab, bt->h_tab, 0) == cudaSuccess &&
                     cudaStreamCreateWithFlags(&bt->cap, cudaStreamNonBlocking) == cudaSuccess;
         if (!ok) { err = "dflash2: the batched round's buffers do not fit"; return false; }
     }
@@ -1590,8 +1705,10 @@ bool Dflash2Drafter::capture_ctx(int n, std::string& err) {
 bool Dflash2Drafter::capture_ctx_once(int n, std::string& err) {
 #endif
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "dflash2: begin capture (ctx)"; return false; }
-    kernels::copy_i32_from_mapped(d_meta_, m_meta_, 32, cs_);
-    const bool ok = record_context(graph_taps_, n, cs_, err);
+    const bool ok = recorded("dflash2 (ctx)", err, [&] {
+        kernels::copy_i32_from_mapped(d_meta_, m_meta_, 32, cs_);
+        return record_context(graph_taps_, n, cs_, err);
+    });
     cudaGraph_t graph = nullptr;
     const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
     if (!ok || ce != cudaSuccess || cudaGraphInstantiate(&ctx_exec_[n], graph, 0) != cudaSuccess) {
@@ -1605,10 +1722,10 @@ bool Dflash2Drafter::capture_ctx_once(int n, std::string& err) {
     cudaGraphDestroy(graph);
     return true;
 }
-bool Dflash2Drafter::record_block_batched(Batch& b, int G, cudaStream_t cs, std::string& err) {
+bool Dflash2Drafter::record_block_batched(Batch& b, int G, cudaStream_t cs, std::string& err DF2_BR_PARAM) {
     using namespace kernels;
     Dflash2Drafter* c0 = b.slot[b.sel[0]];
-    const int N = c0->N_, I = c0->I_, NH = c0->NH_, NKV = c0->NKV_, HD = c0->HD_, ds = c0->dyn_stride_, R = kRows, B = R * G, A = NH * HD;
+    const int N = c0->N_, I = c0->I_, NH = c0->NH_, NKV = c0->NKV_, HD = c0->HD_, ds = c0->dyn_stride_, R = DF2_BR, B = R * G, A = NH * HD;
     auto gw = [&](std::initializer_list<const char*> names, std::initializer_list<float*> outs, const uint8_t* xq, const float* xd) {
         Df2Mat mats[3];
         int nm = 0, n_in = 0;
@@ -1628,9 +1745,16 @@ bool Dflash2Drafter::record_block_batched(Batch& b, int G, cudaStream_t cs, std:
     };
     try {
         for (int i = 0; i < G; ++i) {
+#if __has_include("strata/core/geometry_selected.hpp")
+            if (i > 0) break;   // every slot's rows at once
+            copy_i32_from_mapped(b.d_tab, b.m_tab, Batch::kTabWords, cs);
+            df2_rope_table(b.d_tab + Batch::kRowWords, B, c0->theta_, b.rt, cs);
+            c0->embed_(b.d_tab + Batch::kRowWords + 64, B, b.h, cs);
+#else
             Dflash2Drafter* c = b.slot[b.sel[i]];
             df2_rope_table(c->d_meta_ + 8, R, c->theta_, b.rt + (size_t) i * R * 128, cs);
             c->embed_(c->d_meta_ + 24, R, b.h + (size_t) i * R * N, cs);
+#endif
         }
         df2_rms_quant(b.h, c0->f32("layers.0.input_layernorm.weight"), b.xn, B, N, c0->eps_, b.xq, b.xd, cs);
         for (int l = 0; l < DF2_LAYERS(c0->L_); ++l) {
@@ -1641,9 +1765,17 @@ bool Dflash2Drafter::record_block_batched(Batch& b, int G, cudaStream_t cs, std:
             const std::string qp = p + "self_attn.q_proj.weight", kp = p + "self_attn.k_proj.weight", vp = p + "self_attn.v_proj.weight";
             const std::string op = p + "self_attn.o_proj.weight", gp = p + "mlp.gate_proj.weight", upp = p + "mlp.up_proj.weight", dp = p + "mlp.down_proj.weight";
             gw({akp.c_str()}, {b.dyn}, b.xq, b.xd);
-            df2_conv_quant(b.xn, b.dyn, ds, base_a, B, N, c0->group_, b.xq2, b.xd2, cs);   // every slot's rows (a slot's row 0 has no predecessor)
+            df2_conv_quant(b.xn, b.dyn, ds, base_a, B, N, c0->group_, b.xq2, b.xd2, cs DF2_BR_ARG);   // every slot's rows (a slot's row 0 has no predecessor)
             gw({qp.c_str(), kp.c_str(), vp.c_str()}, {b.q, b.k, b.v}, b.xq2, b.xd2);
             df2_norm_rope_qk(b.q, b.k, c0->f32(p + "self_attn.q_norm.weight"), c0->f32(p + "self_attn.k_norm.weight"), b.rt, b.qn, b.kblk, B, NH, NKV, c0->eps_, cs);
+#if __has_include("strata/core/geometry_selected.hpp")
+            float* pt[Batch::kBS];
+            for (int i = 0; i < G; ++i) pt[i] = b.slot[i]->part_;   // scratch of the round: any slot's
+            const unsigned long long* rings = reinterpret_cast<const unsigned long long*>(b.d_tab + Batch::kMetaWords) + 2 * Batch::kBS * l;
+            if (!df2_attention_qwen4_rings(G, b.qn, (long long) R * A, rings, b.kblk, b.v, (long long) R * NKV * HD, b.d_tab + 17, kRing, pt, b.xq,
+                                           (long long) R * A, b.xd, (long long) R * (A / 32), cs, R))
+                throw std::runtime_error("dflash2: the batched attention does not take this drafter");
+#else
             const float* kr[8]; const float* vr[8]; const int32_t* an[8]; float* pt[8];
             for (int i = 0; i < G && i < 8; ++i) {
                 Dflash2Drafter* c = b.slot[b.sel[i]];
@@ -1659,25 +1791,34 @@ bool Dflash2Drafter::record_block_batched(Batch& b, int G, cudaStream_t cs, std:
                                   b.v + (size_t) i * R * NKV * HD, c->d_meta_ + 17, kRing, -1, c->part_, b.xq + (size_t) i * R * A,
                                   b.xd + (size_t) i * R * (A / 32), cs);
             }
+#endif
             gw({op.c_str()}, {b.o}, b.xq, b.xd);
             df2_conv_rms_quant(b.o, b.dyn + ds / 2, ds, base_a + 2 * N, b.h, c0->f32(p + "post_attention_layernorm.weight"), b.xn, B, N, c0->group_,
-                               c0->eps_, b.xq, b.xd, cs);
+                               c0->eps_, b.xq, b.xd, cs DF2_BR_ARG);
             gw({mkp.c_str()}, {b.dyn}, b.xq, b.xd);
-            df2_conv_quant(b.xn, b.dyn, ds, base_m, B, N, c0->group_, b.xq2, b.xd2, cs);
+            df2_conv_quant(b.xn, b.dyn, ds, base_m, B, N, c0->group_, b.xq2, b.xd2, cs DF2_BR_ARG);
             gw({gp.c_str(), upp.c_str()}, {b.gate, b.up}, b.xq2, b.xd2);
             df2_swiglu_quant(b.gate, b.up, B, I, b.xq, b.xd, cs);
             gw({dp.c_str()}, {b.mlp}, b.xq, b.xd);
             const std::string next_gamma = l + 1 < DF2_LAYERS(c0->L_) ? "layers." + std::to_string(l + 1) + ".input_layernorm.weight" : std::string("norm.weight");
             float* dst = l + 1 < DF2_LAYERS(c0->L_) ? b.xn : b.fn;
-            df2_conv_rms_quant(b.mlp, b.dyn + ds / 2, ds, base_m + 2 * N, b.h, c0->f32(next_gamma), dst, B, N, c0->group_, c0->eps_, b.xq, b.xd, cs);
+            df2_conv_rms_quant(b.mlp, b.dyn + ds / 2, ds, base_m + 2 * N, b.h, c0->f32(next_gamma), dst, B, N, c0->group_, c0->eps_, b.xq, b.xd, cs DF2_BR_ARG);
         }
+#if __has_include("strata/core/geometry_selected.hpp")
+        // [claude 12-23] every row at once (a slot's drafts are its rows from 1 on): the head's q8_1, the selector's projection
+        for (int c = 0; c < B; c += 32) native_quantize_q8_1(b.fn + (size_t) c * N, b.gx + (size_t) c * b.rowb, N, std::min(32, B - c), cs);
+        df2_quant_rows(b.fn, N, B, b.xq, b.xd, cs);
+        gw({"candidate_selector.hidden_projection.weight"}, {b.hsel}, b.xq, b.xd);
+#else
         for (int i = 0; i < G; ++i) {   // each slot's draft rows 1..7: the head's q8_1 (its wide area) and the selector projection
-            Dflash2Drafter* c = b.slot[b.sel[i]];
             const float* rows = b.fn + (size_t) (i * R + 1) * N;
+            Dflash2Drafter* c = b.slot[b.sel[i]];
+            float* const hsel = c->hsel_;
             native_quantize_q8_1(rows, c->xq_, N, kDrafts, cs);
             df2_quant_rows(rows, N, kDrafts, c->xqp_, c->xdp_, cs);
-            c->gemm({"candidate_selector.hidden_projection.weight"}, {c->hsel_}, kDrafts, cs, c->xqp_, c->xdp_);
+            c->gemm({"candidate_selector.hidden_projection.weight"}, {hsel}, kDrafts, cs, c->xqp_, c->xdp_);
         }
+#endif
     } catch (const std::exception& e) {
         err = e.what();
         return false;
@@ -1685,10 +1826,99 @@ bool Dflash2Drafter::record_block_batched(Batch& b, int G, cudaStream_t cs, std:
     return true;
 }
 
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude 12-24] context_many: its input table and the block's scratch are the batched round's, so whatever uses either next waits for the pass
+namespace { cudaEvent_t g_cm_ev = nullptr; bool g_cm_pending = false; }
+void Dflash2Drafter::ctx_many_wait() {
+    if (!g_cm_pending) return;
+    cudaEventSynchronize(g_cm_ev);
+    g_cm_pending = false;
+}
+std::function<void(int, int, int32_t*)> Dflash2Drafter::first_drafts;
+static int first_base = 0;   // draft_many in chunks: the chunk's first drafter in the caller's list (it waits for the round, so one value will do)
+void* Dflash2Drafter::peer_queue = nullptr;
+bool Dflash2Drafter::context_many(Dflash2Drafter* const* ds, int n, const float* const* taps, const int* n_new, const int64_t* pos0, cudaStream_t cs, std::string& err) {
+    if (n < 1) return true;
+    const OnDevice on_device(ds[0]->device_);
+    for (int i = 0; i < n; ++i) ds[i]->ctx_wait();
+    Batch* bt = batch_of(ds[0]->device_, false);
+    if (bt == nullptr || !batch_alloc(bt, err)) { if (err.empty()) err = "dflash2: context_many: no batched round here"; return false; }
+    if (g_cm_ev == nullptr && cudaEventCreateWithFlags(&g_cm_ev, cudaEventDisableTiming) != cudaSuccess) { err = "dflash2: context_many: event"; return false; }
+    if (!batch_context(*bt, ds, n, taps, n_new, pos0, cs, err)) { if (err.empty()) err = "dflash2: context_many: not on this card"; return false; }
+    if (cudaEventRecord(g_cm_ev, cs) != cudaSuccess) { err = "dflash2: context_many: event record"; return false; }
+    g_cm_pending = true;
+    (void) cudaStreamQuery(cs);
+    for (int i = 0; i < n; ++i) ds[i]->have_ctx_ = std::max<int64_t>(ds[i]->have_ctx_, pos0[i] + n_new[i]);
+    return true;
+}
+bool Dflash2Drafter::batch_context(Batch& b, Dflash2Drafter* const* ds, int n, const float* const* taps, const int* n_new, const int64_t* pos0,
+                                   cudaStream_t cs, std::string& err) {
+    using namespace kernels;
+    static const bool on = [] { const char* e = std::getenv("STRATA_DF2_CTX_BATCH"); return !(e && e[0] == '0'); }();
+    Dflash2Drafter* c0 = ds[0];
+    const int N = c0->N_, tap_n = (int) c0->taps_.size() * N;
+    int T = 0;
+    for (int i = 0; i < n; ++i) T += n_new[i];
+    if (!on || n > Batch::kBS || T < 1 || T > 64 || c0->L_ > 8 || skip_part("ctx")) return false;
+    auto* rows = reinterpret_cast<Df2CtxRow*>(b.hc_tab);
+    int32_t* pos = b.hc_tab + 64 * 4;
+    auto* rings = reinterpret_cast<unsigned long long*>(b.hc_tab + 64 * 5);
+    for (int i = 0, r = 0; i < n; ++i)
+        for (int j = 0; j < n_new[i]; ++j, ++r) {
+            rows[r] = Df2CtxRow{(unsigned long long) (uintptr_t) (taps[i] + (size_t) j * tap_n), (int32_t) (pos0[i] + j), i};
+            pos[r] = (int32_t) (pos0[i] + j);
+        }
+    for (int l = 0; l < c0->L_; ++l)
+        for (int i = 0; i < n; ++i) {
+            rings[2 * Batch::kBS * l + i] = (unsigned long long) (uintptr_t) ds[i]->kring_[l];
+            rings[2 * Batch::kBS * l + Batch::kBS + i] = (unsigned long long) (uintptr_t) ds[i]->vring_[l];
+        }
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    const auto* drows = reinterpret_cast<const Df2CtxRow*>(b.dc_tab);
+    const auto* drings = reinterpret_cast<const unsigned long long*>(b.dc_tab + 64 * 5);
+    auto m = [&](const std::string& name, float* y) { const Tensor& t = c0->find(name.c_str()); return Df2Mat{c0->blob_ + t.off, y, (int) t.rows}; };
+    try {
+        copy_i32_from_mapped(b.dc_tab, b.mc_tab, Batch::kCtxWords, cs);
+        df2_rope_table(b.dc_tab + 64 * 4, T, c0->theta_, b.rt, cs);
+        df2_quant_rows_at(drows, tap_n, T, b.xqc, b.xdc, cs);
+        const Df2Mat fc = m("fc.weight", b.o);
+        if (!df2_gemm_wide(&fc, 1, b.xqc, b.xdc, tap_n, T, cs)) return false;   // (another card: nothing written yet that the slots' passes do not write again)
+        df2_rms_quant(b.o, c0->f32("hidden_norm.weight"), nullptr, T, N, c0->eps_, b.xq, b.xd, cs);
+        for (int l = 0; l < c0->L_; ++l) {
+            const std::string p = "layers." + std::to_string(l) + ".self_attn.";
+            const Df2Mat kv[2] = {m(p + "k_proj.weight", b.k), m(p + "v_proj.weight", b.v)};
+            if (!df2_gemm_wide(kv, 2, b.xq, b.xd, N, T, cs)) throw std::runtime_error("the batched context's keys and values");
+            df2_kv_ring_at(b.k, b.v, c0->f32(p + "k_norm.weight"), drows, drings + 2 * Batch::kBS * l, b.rt, kRing, T, c0->NKV_, c0->eps_, cs);
+        }
+    } catch (const std::exception& e) {
+        err = std::string("dflash2: ") + e.what();
+        return false;
+    }
+    return true;
+}
+#endif
+
 // [claude 12-17] the batched round's head over two cards (Codex c4800 #4): this card the rows [0, row0) of every group's wide head, the
 // parent's other card (set_head_peer's rows [row0, R)) the rest; each side its partial top-k blocks, merged here per slot (df2_topk_merge2,
 // the same picks as df2_topk over the whole row), then each slot's selector.  Proposals only.  False + empty err: not applicable.
-bool Dflash2Drafter::batch_head_split(Batch& b, Dflash2Drafter* const* ds, int n, const Dflash2Drafter* w0, int gmax, cudaStream_t cs, std::string& err) {
+#if __has_include("strata/core/geometry_selected.hpp")
+// the list another drafter's first drafts are put in while the round runs (first_drafts); given: null where there is none
+static bool first_list(int n, const int32_t*& dev, float& below, const int32_t*& given, std::string& err) {
+    given = nullptr;
+    if (!Dflash2Drafter::first_drafts) return true;
+    static int32_t *h_first = nullptr, *m_first = nullptr;
+    if (h_first == nullptr && (cudaHostAlloc((void**) &h_first, 64 * 4, cudaHostAllocMapped) != cudaSuccess ||
+                               cudaHostGetDevicePointer((void**) &m_first, h_first, 0) != cudaSuccess)) { err = "dflash2: the first drafts' list"; return false; }
+    for (int i = 0; i < n; ++i) h_first[i] = -1;
+    dev = m_first;
+    // where this drafter is sure of its own first draft it keeps it (0.8, replayed on 15 texts: 4 streams +0.8..1.5 %); 2: never
+    static const float own_from = [] { const char* e = std::getenv("STRATA_DF2_FIRST_OWN"); return e ? (float) std::atof(e) : 0.8f; }();
+    below = own_from;
+    given = h_first;
+    return true;
+}
+#endif
+bool Dflash2Drafter::batch_head_split(Batch& b, Dflash2Drafter* const* ds, int n, const Dflash2Drafter* w0, int gmax, cudaStream_t cs, std::string& err DF2_KD_PARAM) {
     using namespace kernels;
     const Dflash2Drafter* hp = w0->hparent_;
     static bool said = false;
@@ -1765,8 +1995,73 @@ bool Dflash2Drafter::batch_head_split(Batch& b, Dflash2Drafter* const* ds, int n
         }
     }
     volatile uint32_t* hf = (volatile uint32_t*) b.hs_host;
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (b.hs_ran != nullptr) {   // the last round ended on an error between the cards' halves
+        const OnDevice on(b.hs_dev);
+        if (cudaStreamSynchronize((cudaStream_t) b.hs_ran) != cudaSuccess) { err = std::string("dflash2 head split: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+        b.hs_ran = nullptr;
+    }
+#endif
     for (int i = 0; i < 4; ++i) hf[i] = 0u;   // both cards finished the last round (draft_many synchronizes)
     std::atomic_thread_fence(std::memory_order_seq_cst);
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (cpt && peer_queue != nullptr) {   // [claude 12-25] the drafting slots by position, every pick step one launch for all of them
+        cudaStream_t ps = (cudaStream_t) peer_queue;
+        const int64_t gxs = (int64_t) ((size_t) b.rows * b.rowb), base = 64 + 8 * (int64_t) b.xqb;   // a slot's rows lie b.rows apart: sent as they are
+        if (gxs > (int64_t) b.xqb) return no("the rows' layout");
+        const int64_t send = (G - 1) * gxs + kd * (int64_t) b.rowb;
+        // everything that can fail for memory comes before the first launch: the other card's half waits for this one's rows
+        if (b.hs_scr1 == nullptr && cudaMalloc((void**) &b.hs_scr1, 8 * b.partw * 4) != cudaSuccess) { (void) cudaGetLastError(); b.hs_scr1 = nullptr; b.hs_state = -1; return no("no memory for the partials"); }
+        Df2PickSlots z{};
+        const int32_t* given = nullptr;
+        if (!first_list(n, z.first, z.first_below, given, err)) return false;
+        b.hs_ran = ps;
+        try {
+            {
+                const OnDevice on(b.hs_dev);
+                uint32_t* f0 = (uint32_t*) b.hs_h0;
+                if (hst) cudaEventRecord(he0[0], ps);
+                wait_handoff(f0 + 0, 1u, f0 + 3, 100000000ull, ps);
+                if (hst) cudaEventRecord(he0[1], ps);
+                copy_from_mapped((float*) b.hs_xq0, (const float*) (b.hs_h0 + 64), send / 4, ps);
+                DF2_HEAD_WIDE(hp->hs_type_, hp->hs_w_[0], b.hs_xq0, gxs, b.hs_lg0, (int64_t) kDrafts * rp * 4, rp, (int) rp, w0->N_, G, kd, ps);
+                if (hst) cudaEventRecord(he0[2], ps);
+                df2_topk_part_range_slots(b.hs_lg0, (int64_t) kDrafts * rp, rp, (int) R, split, kDf2TopBlocks - split, kd, G, b.hs_scr0, (int64_t) b.partw, ps);
+                handoff_publish((float*) (b.hs_h0 + base), (const float*) b.hs_scr0, (int64_t) (G * b.partw), nullptr, 0, nullptr, 0, b.hs_cnt0, f0 + 1, ps);
+                if (hst) cudaEventRecord(he0[3], ps);
+                (void) cudaStreamQuery(ps);
+            }
+            const Dflash2Drafter* f = ds[0];
+            float* lg = (float*) ((uint8_t*) f->logits_ - (int64_t) f->wide_idx_ * (int64_t) f->wide_stride_);
+            uint32_t* f1 = (uint32_t*) b.hs_h1;
+            if (hst) cudaEventRecord(he1[0], cs);
+            handoff_publish((float*) (b.hs_h1 + 64), (const float*) b.gx_of(0), send / 4, nullptr, 0, nullptr, 0, b.hs_cnt1, f1 + 0, cs);
+            DF2_HEAD_WIDE(w0->head_type_, w0->head_w_, b.gx_of(0), gxs, lg, (int64_t) f->wide_stride_, R, (int) row0, w0->N_, G, kd, cs);
+            if (hst) cudaEventRecord(he1[1], cs);
+            df2_topk_part_range_slots(lg, (int64_t) f->wide_stride_ / 4, R, (int) R, 0, split, kd, G, b.hs_scr1, (int64_t) b.partw, cs);
+            if (hst) cudaEventRecord(he1[2], cs);
+            wait_handoff(f1 + 1, 1u, f1 + 2, 100000000ull, cs);
+            if (hst) cudaEventRecord(he1[3], cs);
+            for (int i = 0; i < n; ++i) {
+                Dflash2Drafter* d = ds[i];
+                z.val[i] = d->topval_; z.tok[i] = d->toptok_; z.hp[i] = b.hsel_of(i, d->rank_); z.anchor[i] = b.d_tab + 32 * i + 16;
+                z.out_tok[i] = d->out_tok_; z.out_prob[i] = d->out_prob_;
+            }
+            z.idx_map = f->dvocab_; z.rank = f->rank_; z.rows = kd;
+            z.pred_cb = reinterpret_cast<const uint16_t*>(f->blob_ + f->find("candidate_selector.predecessor_codebook").off);
+            z.succ_cb = reinterpret_cast<const uint16_t*>(f->blob_ + f->find("candidate_selector.successor_codebook").off);
+            struct Arg { int n; int32_t* f; } a{n, const_cast<int32_t*>(given)};
+            df2_pick_slots_split(z, n, b.hs_scr1, (int64_t) b.partw, (const uint32_t*) (b.hs_h1 + base), (int64_t) b.partw, split, cs,
+                                 given == nullptr ? nullptr : +[](void* p) { auto* q = static_cast<Arg*>(p); first_drafts(first_base, q->n, q->f); std::atomic_thread_fence(std::memory_order_seq_cst); }, &a);
+            if (hst) cudaEventRecord(he1[4], cs);
+        } catch (const std::exception& e) {
+            err = std::string("dflash2 batched head split: ") + e.what();
+            return false;
+        }
+        return true;
+    }
+    b.hs_ran = b.hs_cs;
+#endif
     try {
         {   // the other card: wait for the rows, its rows of every group's head, its partials, publish
             const OnDevice on(b.hs_dev);
@@ -1775,10 +2070,10 @@ bool Dflash2Drafter::batch_head_split(Batch& b, Dflash2Drafter* const* ds, int n
             wait_handoff(f0 + 0, 1u, f0 + 3, 100000000ull, b.hs_cs);
             if (hst) cudaEventRecord(he0[1], b.hs_cs);
             copy_from_mapped((float*) b.hs_xq0, (const float*) (b.hs_h0 + 64), (int64_t) (G * b.xqb / 4), b.hs_cs);
-            df2_head_wide(hp->hs_w_[0], b.hs_xq0, (int64_t) b.xqb, b.hs_lg0, (int64_t) kDrafts * rp * 4, rp, (int) rp, w0->N_, G, kDrafts, b.hs_cs);
+            DF2_HEAD_WIDE(hp->hs_type_, hp->hs_w_[0], b.hs_xq0, (int64_t) b.xqb, b.hs_lg0, (int64_t) kDrafts * rp * 4, rp, (int) rp, w0->N_, G, DF2_KD, b.hs_cs);
             if (hst) cudaEventRecord(he0[2], b.hs_cs);
             for (int g = 0; g < G; ++g)
-                df2_topk_part_range(b.hs_lg0 + (size_t) g * kDrafts * (size_t) rp, rp, (int) R, split, kDf2TopBlocks - split, kDrafts,
+                df2_topk_part_range(b.hs_lg0 + (size_t) g * kDrafts * (size_t) rp, rp, (int) R, split, kDf2TopBlocks - split, DF2_KD,
                                     b.hs_scr0 + (size_t) g * b.partw, b.hs_cs);
             handoff_publish((float*) (b.hs_h0 + 64 + 8 * b.xqb), (const float*) b.hs_scr0, (int64_t) (G * b.partw), nullptr, 0, nullptr, 0,
                             b.hs_cnt0, f0 + 1, b.hs_cs);
@@ -1790,11 +2085,15 @@ bool Dflash2Drafter::batch_head_split(Batch& b, Dflash2Drafter* const* ds, int n
         if (hst) cudaEventRecord(he1[0], cs);
         const size_t rowb = (size_t) kDrafts * (size_t) (w0->N_ / 32) * 36;
         if (cpt) {
+#if __has_include("strata/core/geometry_selected.hpp")
+            if (cudaMemcpy2DAsync(b.hs_gx, b.xqb, b.gx_of(0), (size_t) b.rows * b.rowb, (size_t) kd * b.rowb, G, cudaMemcpyDeviceToDevice, cs) != cudaSuccess) { err = "dflash2 batched head split: the rows' gather"; return false; }
+#else
             for (int j = 0; j < G; ++j)
                 if (cudaMemcpyAsync(b.hs_gx + (size_t) j * b.xqb, ds[j]->xq_, rowb, cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
                     err = "dflash2 batched head split: the rows' gather";
                     return false;
                 }
+#endif
         } else if (cudaMemcpy2DAsync(b.hs_gx, b.xqb, x0, w0->wide_stride_, rowb, G, cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
             err = "dflash2 batched head split: the rows' gather";
             return false;
@@ -1802,12 +2101,12 @@ bool Dflash2Drafter::batch_head_split(Batch& b, Dflash2Drafter* const* ds, int n
         uint32_t* f1 = (uint32_t*) b.hs_h1;
         handoff_publish((float*) (b.hs_h1 + 64), (const float*) b.hs_gx, (int64_t) (G * b.xqb / 4), nullptr, 0, nullptr, 0, b.hs_cnt1, f1 + 0, cs);
         float* lg_base = (float*) ((uint8_t*) w0->logits_ - back);   // group g's logits at + g x wide_stride
-        df2_head_wide(w0->head_w_, cpt ? b.hs_gx : x0, cpt ? (int64_t) b.xqb : (int64_t) w0->wide_stride_, lg_base, (int64_t) w0->wide_stride_, R,
-                      (int) row0, w0->N_, G, kDrafts, cs);
+        DF2_HEAD_WIDE(w0->head_type_, w0->head_w_, cpt ? b.hs_gx : x0, cpt ? (int64_t) b.xqb : (int64_t) w0->wide_stride_, lg_base, (int64_t) w0->wide_stride_, R,
+                      (int) row0, w0->N_, G, DF2_KD, cs);
         if (hst) cudaEventRecord(he1[1], cs);
         for (int i = 0; i < n; ++i)
             if (ds[i]->wide_ && !ds[i]->use_full_)
-                df2_topk_part_range(cpt ? (float*) ((uint8_t*) lg_base + (size_t) i * w0->wide_stride_) : ds[i]->logits_, R, (int) R, 0, split, kDrafts,
+                df2_topk_part_range(cpt ? (float*) ((uint8_t*) lg_base + (size_t) i * w0->wide_stride_) : ds[i]->logits_, R, (int) R, 0, split, DF2_KD,
                                     ds[i]->topscratch_, cs);
         if (hst) cudaEventRecord(he1[2], cs);
         wait_handoff(f1 + 1, 1u, f1 + 2, 100000000ull, cs);
@@ -1817,9 +2116,13 @@ bool Dflash2Drafter::batch_head_split(Batch& b, Dflash2Drafter* const* ds, int n
         for (int i = 0; i < n; ++i) {
             Dflash2Drafter* d = ds[i];
             if (!d->wide_ || d->use_full_) continue;
-            df2_topk_merge2(d->topscratch_, (const uint32_t*) (b.hs_h1 + 64 + 8 * b.xqb) + (size_t) (cpt ? i : d->wide_idx_) * b.partw, split, d->dvocab_, kDrafts,
+            df2_topk_merge2(d->topscratch_, (const uint32_t*) (b.hs_h1 + 64 + 8 * b.xqb) + (size_t) (cpt ? i : d->wide_idx_) * b.partw, split, d->dvocab_, DF2_KD,
                             d->topval_, d->toptok_, cs);
-            df2_select(d->hsel_, d->topval_, d->toptok_, pc, sc, d->rank_, kDrafts, d->d_meta_ + 16, d->out_tok_, d->out_prob_, cs);
+#if __has_include("strata/core/geometry_selected.hpp")
+            df2_select(b.hsel_of(i, d->rank_), d->topval_, d->toptok_, pc, sc, d->rank_, DF2_KD, b.d_tab + 32 * i + 16, d->out_tok_, d->out_prob_, cs);
+#else
+            df2_select(d->hsel_, d->topval_, d->toptok_, pc, sc, d->rank_, DF2_KD, d->d_meta_ + 16, d->out_tok_, d->out_prob_, cs);
+#endif
         }
         if (hst) cudaEventRecord(he1[4], cs);
     } catch (const std::exception& e) {
@@ -1828,14 +2131,36 @@ bool Dflash2Drafter::batch_head_split(Batch& b, Dflash2Drafter* const* ds, int n
     }
     return true;
 }
+#if __has_include("strata/core/geometry_selected.hpp")
+bool Dflash2Drafter::draft_many(Dflash2Drafter* const* ds, int n, const float* const* taps, const int* n_new, const int64_t* pos0,
+                                const int32_t* anchor, int32_t* const* drafts, float* const* probs, std::string& err, int most) {
+    const int kd = std::max(1, std::min(most, (int) kDrafts));
+    // [claude 12-23] 9..16 drafters of one draft each in one round (2 rows each, one pass over the block's and the head's weights: the head takes 16
+    // columns a pass); more drafts, whole-head rounds or STRATA_DF2_ROUND16=0: 8 at a time, as before
+    static const bool r16 = [] { const char* e = std::getenv("STRATA_DF2_ROUND16"); return !(e && e[0] == '0'); }();
+    static const bool r16_short = [] { const char* e = std::getenv("STRATA_DF2_BLOCK_SHORT"); return !(e && e[0] == '0'); }();
+    if (n > 8 && !(r16 && r16_short && kd == 1 && n <= Batch::kBS)) {
+        for (int i = 0; i < n; i += 8) {
+            first_base = i;
+            const bool ok = draft_many(ds + i, std::min(8, n - i), taps + i, n_new + i, pos0 + i, anchor + i, drafts + i, probs + i, err, most);
+            first_base = 0;
+            if (!ok) return false;
+        }
+        return true;
+    }
+#else
 bool Dflash2Drafter::draft_many(Dflash2Drafter* const* ds, int n, const float* const* taps, const int* n_new, const int64_t* pos0,
                                 const int32_t* anchor, int32_t* const* drafts, float* const* probs, std::string& err) {
+#endif
 #if __has_include("strata/core/geometry_selected.hpp")
     for (int q = 0; q < n; ++q) df2_slot_guard(ds[q] != nullptr && ds[q]->shared_, "draft_many");
 #endif
     if (n <= 0) return true;
     if (n == 1 && !ds[0]->wide_) return ds[0]->draft(taps[0], n_new[0], pos0[0], anchor[0], drafts[0], probs[0], err);
     const OnDevice on_device(ds[0]->device_);
+#if __has_include("strata/core/geometry_selected.hpp")
+    ctx_many_wait();
+#endif
     // [claude 12-15] STRATA_DF2_TIME=1 (measurement): the wait for the card's earlier work apart from the round itself
     static const bool tsplit = [] { const char* e = std::getenv("STRATA_DF2_TIME"); return e && e[0] == '1'; }();
     static double t_wait = 0, t_round = 0, t_host = 0, t_seg[4] = {}, t_pre = 0, t_stage = 0;
@@ -1846,6 +2171,9 @@ bool Dflash2Drafter::draft_many(Dflash2Drafter* const* ds, int n, const float* c
     Clock::time_point tw0 = Clock::now();
     if (tsplit) cudaStreamSynchronize(ds[0]->cs_), cudaDeviceSynchronize();
     const double waited = tsplit ? ms_since(tw0) : 0.0;
+#if __has_include("strata/core/geometry_selected.hpp")
+    int t_kind = -1;   // (STRATA_DF2_TIME) the round's head path
+#endif
     const Clock::time_point t0 = Clock::now();
     if (tsplit) cudaEventRecord(tevs, ds[0]->cs_);
     bool any_odd = false;   // [claude 12-15] a round the batched block does not cover (eager window, whole head, not a wide slot)
@@ -1869,8 +2197,17 @@ bool Dflash2Drafter::draft_many(Dflash2Drafter* const* ds, int n, const float* c
     Batch* bt = batch_env && !any_odd && n >= 2 ? batch_of(ds[0]->device_, false) : nullptr;
     int G = 0;
     for (int i = 0; bt != nullptr && i < n; ++i) G = std::max(G, ds[i]->wide_idx_ + 1);
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (n > Batch::kBS || G > Batch::kMaxIdx) bt = nullptr;   // [claude 12-22] any index
+#else
     if (G > 8) bt = nullptr;   // [claude 12-19] Codex review: slot[8] / sel[8] / blkm[256] hold 8 wide indices; a C9..C16 batch draining
                                // to <= 5 drafting streams can keep a slot >= 8 - the per-slot rounds below, not an out-of-bounds read
+#endif
+#if __has_include("strata/core/geometry_selected.hpp")
+    for (int i = 0; bt != nullptr && i < n; ++i)
+        if (bt->slot[i] == nullptr) bt = nullptr;   // (the first n slots' scratch)
+    const unsigned cmask = 1;   // always over the drafting slots only
+#else
     for (int i = 0; bt != nullptr && i < G; ++i)
         if (bt->slot[i] == nullptr) bt = nullptr;
 #if __has_include("strata/core/geometry_selected.hpp")
@@ -1884,15 +2221,40 @@ bool Dflash2Drafter::draft_many(Dflash2Drafter* const* ds, int n, const float* c
         for (int i = 0; i < n; ++i) m |= 1u << ds[i]->wide_idx_;
         if (__builtin_popcount(m) == n) cmask = m;
     }
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (cmask == 0 && G > 8) bt = nullptr;   // (STRATA_DF2_COMPACT=0)
+#endif
     if (bt != nullptr) {
         int j = 0;
+#if __has_include("strata/core/geometry_selected.hpp")
+        for (int w = 0; w < G; ++w)
+#else
         for (int w = 0; w < 8; ++w)
+#endif
             if (cmask == 0 ? w < G : ((cmask >> w) & 1u) != 0) bt->sel[j++] = w;
     }
+#endif
     const int GB = cmask != 0 ? n : G;   // the block's groups
     if (bt != nullptr) {
 #if __has_include("strata/core/geometry_selected.hpp")
         if (!batch_alloc(bt, err)) return false;
+        auto* ring_tab = reinterpret_cast<unsigned long long*>(bt->h_tab + Batch::kMetaWords);
+        // [claude 12-23] the block only as long as the drafts asked for: a mask row's draft hardly depends on the rows after it (C8, one draft:
+        // 13.51 tokens a window over 2 rows, 13.66 over 8; d872)
+        static const bool br_all = [] { const char* e = std::getenv("STRATA_DF2_BLOCK_SHORT"); return e && e[0] == '0'; }();
+        const int br = bt->rows = br_all ? (int) kRows : std::min((int) kRows, (kd + 2) / 2 * 2);
+        for (int i = 0; i < n; ++i) {   // (draft_many synchronizes at its end: the last round has read its table)
+            std::memcpy(bt->h_tab + 32 * i, ds[i]->h_meta_, 32 * 4);
+            for (int r = 0; r < br; ++r) {
+                bt->h_tab[Batch::kRowWords + i * br + r] = ds[i]->h_meta_[8 + r];
+                bt->h_tab[Batch::kRowWords + 64 + i * br + r] = ds[i]->h_meta_[24 + r];
+            }
+            for (int l = 0; l < ds[i]->L_ && l < 8; ++l) {
+                ring_tab[2 * Batch::kBS * l + i] = (unsigned long long) (uintptr_t) ds[i]->kring_[l];
+                ring_tab[2 * Batch::kBS * l + Batch::kBS + i] = (unsigned long long) (uintptr_t) ds[i]->vring_[l];
+            }
+        }
+        std::atomic_thread_fence(std::memory_order_seq_cst);
 #else
         if (!bt->alloc_ok) {   // the batched rows' buffers, once (64 rows)
             Dflash2Drafter* c0 = bt->slot[0];
@@ -1913,18 +2275,34 @@ bool Dflash2Drafter::draft_many(Dflash2Drafter* const* ds, int n, const float* c
 #endif
         mixed_head = mixed_on && any_full && ds[0]->n_full_ > 0;
         if (tsplit) { cudaEventRecord(tev[0], cs); t_stage += ms_since(t0); }
+#if __has_include("strata/core/geometry_selected.hpp")
+        const bool ctx_done = batch_context(*bt, ds, n, taps, n_new, pos0, cs, err);
+        if (!ctx_done && !err.empty()) return false;
+        for (int i = 0; !ctx_done && i < n; ++i) {
+#else
         for (int i = 0; i < n; ++i) {
+#endif
             if (!ds[i]->capture_ctx(n_new[i], err)) return false;
             if (cudaGraphLaunch(ds[i]->ctx_exec_[n_new[i]], cs) != cudaSuccess) { err = std::string("dflash2 draft (ctx): ") + cudaGetErrorString(cudaGetLastError()); return false; }
         }
         if (tsplit) cudaEventRecord(tev[1], cs);
+#if __has_include("strata/core/geometry_selected.hpp")
+        cudaGraphExec_t& blk = bt->blk[n][br / 2];
+#else
         cudaGraphExec_t& blk = cmask != 0 ? bt->blkm[cmask] : bt->blk[G];
+#endif
         if (!blk) {
 #if __has_include("strata/core/geometry_selected.hpp")
+          const Clock::time_point tcap0 = Clock::now();   // [claude 12-24] the capture's cost, in the line below
           for (int attempt = 0;; ++attempt) {   // [claude 12-19] an invalidated capture is cleared and taken again (capture_ctx)
 #endif
             if (cudaStreamBeginCapture(bt->cap, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "dflash2: begin capture (batched)"; return false; }
+            
+#if __has_include("strata/core/geometry_selected.hpp")
+            const bool ok = record_block_batched(*bt, GB, bt->cap, err, br);
+#else
             const bool ok = record_block_batched(*bt, GB, bt->cap, err);
+#endif
             cudaGraph_t graph = nullptr;
             const cudaError_t ce = cudaStreamEndCapture(bt->cap, &graph);
             if (!ok || ce != cudaSuccess || cudaGraphInstantiate(&blk, graph, 0) != cudaSuccess) {
@@ -1941,17 +2319,41 @@ bool Dflash2Drafter::draft_many(Dflash2Drafter* const* ds, int n, const float* c
 #endif
                 return false;
             }
+#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
+            { size_t nodes = 0;
+              if (cudaGraphGetNodes(graph, nullptr, &nodes) != cudaSuccess) { nodes = 0; (void) cudaGetLastError(); }
+              bt->blk_nodes[n][br / 2] = nodes; }
+#endif
             cudaGraphDestroy(graph);
 #if __has_include("strata/core/geometry_selected.hpp")
             break;
           }
 #endif
+#if __has_include("strata/core/geometry_selected.hpp")
+            { static double cap_ms = 0.0; const double c1 = ms_since(tcap0); cap_ms += c1;
+              std::fprintf(stderr, "strata dflash2: captured the batched round over any %d slots, %d rows each (%.1f ms, %.1f ms of captures so far)\n", n, br, c1, cap_ms); }
+#else
             if (cmask == 0) std::fprintf(stderr, "strata dflash2: captured the batched round over %d slots\n", G);
+#endif
         }
+#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
+        static const bool blk_own = [] { const char* e = std::getenv("STRATA_DF2_BLOCK_OWN"); return !(e && e[0] == '0'); }();   // 0: through HIP's graph launch, as before
+        cudaError_t oe = cudaSuccess;
+        bool own = false;
+        if (blk_own && own_dispatch_enabled() && bt->blk_nodes[n][br / 2] > 0) {
+            auto& o = bt->od[cs];
+            if (!o) o = std::make_unique<OwnDispatch>(ds[0]->device_, cs);
+            own = o->launch(blk, bt->blk_nodes[n][br / 2], oe, [](cudaGraphExec_t) { return true; });   // (the block's graphs live as long as the process)
+            if (own && oe != cudaSuccess) { err = std::string("dflash2 draft (batched): ") + cudaGetErrorString(oe); return false; }
+        }
+        if (!own)
+#endif
         if (cudaGraphLaunch(blk, cs) != cudaSuccess) { err = std::string("dflash2 draft (batched): ") + cudaGetErrorString(cudaGetLastError()); return false; }
         for (int i = 0; i < n; ++i) {
             if (ds[i]->round_window_ != ds[i]->window_) { ++ds[i]->eager_rounds; ds[i]->round_window_ = ds[i]->window_; }
+#if !__has_include("strata/core/geometry_selected.hpp")
             if (ds[i]->use_full_ && !mixed_head && !ds[i]->full_head_tail(cs, err, true)) return false;   // whole-head rounds: their own head, top-k, selector
+#endif
         }
         if (tsplit) cudaEventRecord(tev[2], cs);
     }
@@ -1975,6 +2377,65 @@ bool Dflash2Drafter::draft_many(Dflash2Drafter* const* ds, int n, const float* c
     const Dflash2Drafter* w0 = nullptr;
     for (int i = 0; i < n; ++i)
         if (ds[i]->wide_ && !ds[i]->use_full_) { gmax = std::max(gmax, ds[i]->wide_idx_); w0 = ds[i]; }
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude 12-22] the same, over the drafting slots only (cmask): group j = ds[j]; the logits go to the areas
+    // of slots 0 .. n-1 (every slot's area is scratch between rounds), the picks to each slot's own buffers
+    auto compact_head = [&]() -> bool {   // false + empty err: not applicable
+        const Dflash2Drafter* f0 = ds[0];
+        float* lg = (float*) ((uint8_t*) f0->logits_ - (int64_t) f0->wide_idx_ * (int64_t) f0->wide_stride_);
+        unsigned fm = 0;
+        for (int i = 0; i < n; ++i) {
+            if (ds[i]->use_full_) fm |= 1u << i;
+        }
+        const int64_t rows = fm != 0 ? f0->n_full_ : f0->n_dvocab_;
+        if (!kernels::df2_head_wide_mixed_t(f0->head_type_, f0->head_w_, bt->gx_of(0), (int64_t) ((size_t) bt->rows * bt->rowb), lg, (int64_t) f0->wide_stride_, f0->n_dvocab_, (int) rows, f0->N_, n, kd,
+                                          fm, f0->n_full_, (int) f0->n_dvocab_, cs)) return false;
+        if (tsplit) { cudaEventRecord(tev[3], cs); t_kind = fm != 0 ? 1 : 2; }   // [claude 12-23] (was not stamped: the head's time came out negative)
+        try {
+            kernels::Df2PickSlots z{};
+            for (int i = 0; i < n; ++i) {
+                Dflash2Drafter* d = ds[i];
+                z.logits[i] = (const float*) ((const uint8_t*) lg + (size_t) i * f0->wide_stride_);
+                z.n[i] = d->use_full_ ? (int) d->n_full_ : (int) d->n_dvocab_;
+                z.scratch[i] = d->topscratch_; z.val[i] = d->topval_; z.tok[i] = d->toptok_;
+                z.hp[i] = bt->hsel_of(i, d->rank_); z.anchor[i] = bt->d_tab + 32 * i + 16; z.out_tok[i] = d->out_tok_; z.out_prob[i] = d->out_prob_;
+            }
+            z.idx_map = f0->dvocab_; z.rank = f0->rank_; z.rows = kd;   // (the clones share the parent's vocabulary map and codebooks)
+            z.pred_cb = reinterpret_cast<const uint16_t*>(f0->blob_ + f0->find("candidate_selector.predecessor_codebook").off);
+            z.succ_cb = reinterpret_cast<const uint16_t*>(f0->blob_ + f0->find("candidate_selector.successor_codebook").off);
+            const int32_t* given = nullptr;
+            if (!first_list(n, z.first, z.first_below, given, err)) return false;
+            if (given != nullptr) {
+                struct Arg { int n; int32_t* f; } a{n, const_cast<int32_t*>(given)};
+                kernels::df2_pick_slots(z, n, cs, [](void* p) { auto* q = static_cast<Arg*>(p); first_drafts(first_base, q->n, q->f); std::atomic_thread_fence(std::memory_order_seq_cst); }, &a);
+            } else kernels::df2_pick_slots(z, n, cs);
+        } catch (const std::exception& e) { err = e.what(); return false; }
+        return true;
+    };
+    auto to_slots = [&]() -> bool {   // a head path that reads the slots' own buffers: what the block left by position goes there
+        const size_t rowb = (size_t) (bt->rows - 1) * bt->rowb;
+        for (int i = 0; i < n; ++i)
+            if (cudaMemcpyAsync(ds[i]->xq_, bt->gx_of(i), rowb, cudaMemcpyDeviceToDevice, cs) != cudaSuccess ||
+                cudaMemcpyAsync(ds[i]->d_meta_, bt->d_tab + 32 * i, 32 * 4, cudaMemcpyDeviceToDevice, cs) != cudaSuccess ||
+                cudaMemcpyAsync(ds[i]->hsel_, bt->hsel_of(i, ds[i]->rank_), (size_t) (bt->rows - 1) * ds[i]->rank_ * 4, cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+                err = "dflash2: the batched rows' copy to their slots";
+                return false;
+            }
+        return true;
+    };
+    // [claude 12-23] few columns: the whole head on this card is one pass over its weights, as quick as its two halves on two cards with their
+    // hand-over (8 slots, one draft: 0.67 + 0.35 ms with the picks a slot at a time, split 0.76; d870)
+    // [claude 12-25] ... unless the other card is free behind its own drafts and its half costs no launch a slot (peer_queue)
+    if (bt != nullptr && (any_full || (n * kd <= 16 && (peer_queue == nullptr || bt->hs_state < 0)))) {
+        if (mixed_on && compact_head()) { mixed_head = false; w0 = nullptr; }
+        else {
+            if (!err.empty() || !to_slots()) return false;
+            for (int i = 0; i < n; ++i)
+                if (ds[i]->use_full_ && !ds[i]->full_head_tail(cs, err, true)) return false;
+            mixed_head = false;
+        }
+    }
+#endif
     // [claude 12-15] batched rounds with whole-head slots: one WMMA pass over the whole head for every slot (the whole-head groups write
     // every row at their pitch, the others their prefix) instead of a separate whole-head read per such slot
     if (mixed_head) {
@@ -1987,7 +2448,7 @@ bool Dflash2Drafter::draft_many(Dflash2Drafter* const* ds, int n, const float* c
             if (f0 == nullptr || ds[i]->wide_idx_ < f0->wide_idx_) f0 = ds[i];
         }
         const int64_t back = (int64_t) f0->wide_idx_ * (int64_t) f0->wide_stride_;
-        if (!kernels::df2_head_wide_mixed(f0->head_w_, (const uint8_t*) f0->xq_ - back, (int64_t) f0->wide_stride_, (float*) ((uint8_t*) f0->logits_ - back),
+        if (!kernels::df2_head_wide_mixed_t(f0->head_type_, f0->head_w_, (const uint8_t*) f0->xq_ - back, (int64_t) f0->wide_stride_, (float*) ((uint8_t*) f0->logits_ - back),
                                           (int64_t) f0->wide_stride_, f0->n_dvocab_, (int) f0->n_full_, f0->N_, gm + 1, kDrafts, fm, f0->n_full_,
                                           (int) f0->n_dvocab_, cs)) {   // another card: each whole-head slot its own head read
             for (int i = 0; i < n; ++i)
@@ -2008,16 +2469,25 @@ bool Dflash2Drafter::draft_many(Dflash2Drafter* const* ds, int n, const float* c
     static const bool bhs_env = [] { const char* e = std::getenv("STRATA_BATCH_DF2_HSPLIT"); return !(e && e[0] == '0'); }();
     if (w0 != nullptr && bhs_env && bt != nullptr) {
         std::string e2;
-        if (batch_head_split(*bt, ds, n, w0, cmask != 0 ? -1 - n : gmax, cs, e2)) {   // [claude 12-18] < 0: compact (n groups, ds order)   // done: head, top-k and selector of every wide slot
+        if (batch_head_split(*bt, ds, n, w0, cmask != 0 ? -1 - n : gmax, cs, e2 DF2_KD_ARG)) {   // [claude 12-18] < 0: compact (n groups, ds order)   // done: head, top-k and selector of every wide slot
             w0 = nullptr;
             if (tsplit) cudaEventRecord(tev[3], cs);   // (STRATA_DF2_TIME: the head stage's end, as the one-card path records it)
+#if __has_include("strata/core/geometry_selected.hpp")
+            t_kind = 0;
+#endif
         }
         else if (!e2.empty()) { err = e2; return false; }                     // (false + no error: not applicable, the one-card head below)
     }
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (w0 != nullptr && bt != nullptr && cmask != 0 && !any_full) {   // the one-card head, the drafting slots only
+        if (compact_head()) w0 = nullptr;
+        else if (!err.empty() || !to_slots()) return false;
+    }
+#endif
     if (w0 != nullptr) {
         const int64_t back = (int64_t) w0->wide_idx_ * (int64_t) w0->wide_stride_;
         try {
-            kernels::df2_head_wide(w0->head_w_, (const uint8_t*) w0->xq_ - back, (int64_t) w0->wide_stride_, (float*) ((uint8_t*) w0->logits_ - back),
+            DF2_HEAD_WIDE(w0->head_type_, w0->head_w_, (const uint8_t*) w0->xq_ - back, (int64_t) w0->wide_stride_, (float*) ((uint8_t*) w0->logits_ - back),
                                    (int64_t) w0->wide_stride_, w0->n_dvocab_, (int) w0->n_dvocab_, w0->N_, gmax + 1, kDrafts, cs);
         } catch (const std::exception& e) {
             err = e.what();
@@ -2033,14 +2503,23 @@ bool Dflash2Drafter::draft_many(Dflash2Drafter* const* ds, int n, const float* c
     if (tsplit && bt != nullptr) cudaEventRecord(tev[4], cs);
     // [claude 12-15] STRATA_DF2_BATCH_CHECK=1 (debug): slot ds[0]'s rows of the batched block vs its own round graph (run after it)
     static int chk_left = [] { const char* e = std::getenv("STRATA_DF2_BATCH_CHECK"); return e ? std::atoi(e) : 0; }();
-    for (int ci = 0; bt != nullptr && chk_left > 0 && ci < n; ++ci) if (!ds[ci]->use_full_ && ds[ci]->round_window_ == ds[ci]->window_ && h_meta_ok(ds[ci])) {
+    for (int ci = 0; bt != nullptr && chk_left > 0 && ci < n && bt->rows == kRows; ++ci) if (!ds[ci]->use_full_ && ds[ci]->round_window_ == ds[ci]->window_ && h_meta_ok(ds[ci])) {
         if (ci == n - 1) --chk_left;
         Dflash2Drafter* c = ds[ci];
+#if __has_include("strata/core/geometry_selected.hpp")
+        const int N = c->N_, R = kRows, i = ci;   // (by position)
+        if (!c->exec_[n_new[ci]] && !c->capture(n_new[ci], c->graph_taps_, err)) return false;
+#else
         const int N = c->N_, R = kRows, i = c->wide_idx_;
+#endif
         std::vector<float> a((size_t) R * N), b2((size_t) R * N), ha((size_t) kDrafts * c->rank_), hb((size_t) kDrafts * c->rank_);
         cudaStreamSynchronize(cs);
         cudaMemcpy(a.data(), bt->fn + (size_t) i * R * N, a.size() * 4, cudaMemcpyDeviceToHost);
+#if __has_include("strata/core/geometry_selected.hpp")
+        cudaMemcpy(ha.data(), bt->hsel_of(ci, c->rank_), ha.size() * 4, cudaMemcpyDeviceToHost);
+#else
         cudaMemcpy(ha.data(), c->hsel_, ha.size() * 4, cudaMemcpyDeviceToHost);
+#endif
         if (cudaGraphLaunch(c->exec_[n_new[ci]], cs) == cudaSuccess && cudaStreamSynchronize(cs) == cudaSuccess) {
             cudaMemcpy(b2.data(), c->fn_, b2.size() * 4, cudaMemcpyDeviceToHost);
             cudaMemcpy(hb.data(), c->hsel_, hb.size() * 4, cudaMemcpyDeviceToHost);
@@ -2075,6 +2554,46 @@ bool Dflash2Drafter::draft_many(Dflash2Drafter* const* ds, int n, const float* c
     const double host_ms = ms_since(t0);
     if (cudaStreamSynchronize(cs) != cudaSuccess) { err = std::string("dflash2 draft: ") + cudaGetErrorString(cudaGetLastError()); return false; }
     const double ms = ms_since(t0);
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude 12-25] the split head's flags, as draft() reads them: where a card waited 100 ms in vain the picks may come from an older round's rows.
+    // The round's drafts are dropped, and the other card's queue ends before the next round clears the flags
+    bool drop = false;
+    if (bt != nullptr && bt->hs_ran != nullptr) {
+        const volatile uint32_t* hf = (const volatile uint32_t*) bt->hs_host;
+        static const long fail_at = [] { const char* e = std::getenv("STRATA_DF2_HS_FAIL_AT"); return e ? std::atol(e) : -1L; }();   // (tests)
+        static long split_rounds = 0;
+        drop = hf[2] != 0u || hf[3] != 0u || (fail_at >= 0 && split_rounds++ == fail_at);
+        bt->hs_late = drop ? bt->hs_late + 1 : 0;
+        if (drop) {
+            std::fprintf(stderr, "strata dflash2: the batched head split timed out (CUDA%d waited %u, CUDA%d %u): the round's drafts are dropped (%d in a row)%s\n",
+                         ds[0]->device_, hf[2], bt->hs_dev, hf[3], bt->hs_late, bt->hs_late >= 3 ? "; the head runs on one card from now on" : "");
+            { const OnDevice on(bt->hs_dev); if (cudaStreamSynchronize((cudaStream_t) bt->hs_ran) != cudaSuccess) { err = std::string("dflash2 head split: ") + cudaGetErrorString(cudaGetLastError()); return false; } }
+            if (bt->hs_late >= 3) bt->hs_state = -1;
+        }
+        bt->hs_ran = nullptr;
+    }
+    // [claude 12-23] STRATA_DF2_TIME=1: the round's stages by drafting slots and by head path (0 split over both cards, 1 whole head in one
+    // pass, 2 short head on one card, 3 not batched: a round a slot), GPU ms from the stamps
+    if (tsplit) {
+        struct Row { long c = 0; double wait = 0, round = 0, seg[4] = {}; long rows = 0; };
+        static Row tab[4][33];
+        static long calls = 0;
+        Row& r = tab[bt == nullptr ? 3 : t_kind < 0 ? 2 : t_kind][std::min(n, 32)];
+        ++r.c; r.wait += waited; r.round += ms;
+        for (int i = 0; i < n; ++i) r.rows += n_new[i];
+        if (bt != nullptr) for (int k = 0; k < 4; ++k) { float e = 0; if (cudaEventElapsedTime(&e, tev[k], tev[k + 1]) == cudaSuccess) r.seg[k] += e; }
+        (void) cudaGetLastError();
+        if (++calls % 200 == 0)
+            for (int k = 0; k < 4; ++k)
+                for (int q = 0; q <= 32; ++q)
+                    if (tab[k][q].c >= 5) {
+                        const Row& x = tab[k][q]; const double c = (double) x.c;
+                        std::fprintf(stderr, "strata dflash2 rounds: %s, %d slots: %ld rounds, wait %.3f, round %.3f ms = ctx %.3f (%.1f rows) + block %.3f + head %.3f + top-k/select %.3f\n",
+                                     k == 0 ? "head split" : k == 1 ? "whole head" : k == 2 ? "one-card head" : "a round a slot", q, x.c, x.wait / c, x.round / c, x.seg[0] / c,
+                                     (double) x.rows / c, x.seg[1] / c, x.seg[2] / c, x.seg[3] / c);
+                    }
+    }
+#endif
     if (tsplit) {
         t_wait += waited; t_round += ms; t_host += host_ms;
         if (bt != nullptr) for (int k = 0; k < 4; ++k) { float e = 0; cudaEventElapsedTime(&e, tev[k], tev[k + 1]); t_seg[k] += e; }
@@ -2087,6 +2606,9 @@ bool Dflash2Drafter::draft_many(Dflash2Drafter* const* ds, int n, const float* c
     }
     for (int i = 0; i < n; ++i) {
         ds[i]->round_finish(n_new[i], pos0[i], drafts[i], probs[i]);
+#if __has_include("strata/core/geometry_selected.hpp")
+        for (int k = drop ? 0 : kd; k < kDrafts; ++k) { drafts[i][k] = -1; if (probs[i]) probs[i][k] = 0.0f; }
+#endif
         ds[i]->ms_draft += ms / n;
     }
     return true;

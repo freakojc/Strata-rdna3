@@ -1,20 +1,22 @@
 # Strata Terminal: one-line installer for Windows (PowerShell 5.1 or newer).
 #
-#     irm https://github.com/Niko1221/Strata/releases/latest/download/install.ps1 | iex
+#     irm <feed>/install.ps1 | iex
 #
 # What it does, in order (and nothing else):
 #   1. finds out which computer this is (Windows, processor, graphics card);
 #   2. downloads the Terminal archive named in the release folder's install-manifest.txt and checks its SHA-256 against it;
 #   3. unpacks it into  %LOCALAPPDATA%\Strata\terminal\<version>  (no administrator rights);
-#   4. checks the release's signed feed with the Terminal it just unpacked (`strata update --check`); if that fails it removes what it
-#      unpacked and stops;
+#   4. has the Terminal it just unpacked check the folder's signed update feed (`strata update --check`); if that fails it removes what it
+#      unpacked and stops. This says that later engines and updates from the folder can be verified. It does NOT verify the Terminal: that is
+#      the program doing the check, and step 2's manifest is not signed. Whoever controls the folder controls what is installed here;
 #   5. adds  %LOCALAPPDATA%\Strata\terminal\current\bin  to your user PATH and prints:  Installed. Run: strata launch
 #
 # The engine and the model are not part of this: `strata launch` fetches the engine for your graphics card the first time you choose
 # a model, from the same release folder, signed.
 #
-# <feed> is where the release folder is hosted: GitHub Releases of Niko1221/Strata (the "latest" release's files), built in as the default.
-# Set $env:STRATA_FEED to another folder (a URL) to use that instead, for example a local test feed:  $env:STRATA_FEED='http://127.0.0.1:8099'; irm http://127.0.0.1:8099/install.ps1 | iex
+# <feed> is where the release folder is hosted. This project publishes no release files (strata_control/release_source.json), so none is built
+# in; a release or a local test feed (make_local_feed.py) writes its own address into $releaseFolder below.
+# Set $env:STRATA_FEED to a folder (a URL) to use that, for example a local test feed:  $env:STRATA_FEED='http://127.0.0.1:8099'; irm http://127.0.0.1:8099/install.ps1 | iex
 # Optional: $env:STRATA_DATA_DIR (default %LOCALAPPDATA%\Strata), $env:STRATA_INSTALL_TEST_TRUST='1' (a test feed: trust only its
 # test-trust.json for step 4), $env:STRATA_NO_PATH='1' (do not change the user PATH).
 & {   # a child scope: `irm | iex` runs in the caller's scope, and this script's variables must not overwrite the caller's
@@ -26,14 +28,15 @@ function Die([string]$msg) { [Console]::Error.WriteLine("strata installer: $msg"
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
 try { if ([Net.WebRequest]::DefaultWebProxy) { [Net.WebRequest]::DefaultWebProxy.Credentials = [Net.CredentialCache]::DefaultNetworkCredentials } } catch { }
 
-$feed = if ($env:STRATA_FEED) { $env:STRATA_FEED } else { 'https://github.com/Niko1221/Strata/releases/latest/download' }
+$releaseFolder = ''
+$feed = if ($env:STRATA_FEED) { $env:STRATA_FEED } else { $releaseFolder }
 $feed = $feed.TrimEnd('/')
 if (-not $feed) {
-    Die 'this installer does not know where the Strata release folder is. Set $env:STRATA_FEED to its address and run it again, for example: $env:STRATA_FEED=''https://example.org/strata'''
+    Die 'this project publishes no release files, so there is nothing to install from here. Get the source instead: https://github.com/nicejunjie/Strata-rdna3 (git clone, then START-HERE.bat). To install from another release folder, set $env:STRATA_FEED to its address, for example: $env:STRATA_FEED=''https://example.org/strata'''
 }
 if ([Environment]::OSVersion.Platform -ne 'Win32NT') { Die 'this is the Windows installer; on Linux or macOS use install.sh.' }
 $arch = $env:PROCESSOR_ARCHITEW6432; if (-not $arch) { $arch = $env:PROCESSOR_ARCHITECTURE }
-if ($arch -ne 'AMD64') { Die "this computer ($arch) is a Windows on ARM PC. Strata needs an NVIDIA or AMD graphics card and has no engine for ARM processors, so it could not run a model here. Run this installer on a Windows PC with an Intel or AMD processor (x64) and one of those cards." }
+if ($arch -ne 'AMD64') { Die "this computer ($arch) is a Windows on ARM PC. Strata needs an AMD graphics card and has no engine for ARM processors, so it could not run a model here. Run this installer on a Windows PC with an Intel or AMD processor (x64) and an AMD card." }
 $platform = 'windows-x86_64'
 $gpu = ''
 # a discrete card is named before a built-in one (a Ryzen's "AMD Radeon(TM) Graphics" is listed first on many PCs); this line is only for the person to read
@@ -53,6 +56,8 @@ try {
     if (-not $line) { Die "this release has no Terminal for $platform." }
     $f = -split $line
     $version, $rel, $want, $size = $f[1], $f[2], $f[3].ToLower(), $f[4]
+    # the version names a folder that is replaced below, and the manifest is not signed: nothing but a plain name gets there
+    if ($version -notmatch '^[0-9A-Za-z_+-][0-9A-Za-z._+-]*$') { Die "the release's manifest is damaged (version `"$version`"). Nothing was installed." }
     Write-Host "  Terminal $version ($([math]::Round([double]$size / 1MB)) MB)"
     Write-Host 'Downloading...'
     $zip = Join-Path $work 'terminal.zip'
@@ -60,7 +65,7 @@ try {
     catch { Die "the download failed ($($_.Exception.Message)). Check your internet connection and run this again; nothing was installed." }
     $got = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
     if ($got -ne $want) { Die "the download does not match the release's checksum (got $got, wanted $want). It was not installed; try again." }
-    Write-Host '  Checksum ok.'
+    Write-Host '  Checksum ok: the download is the one this folder names.'
 
     $dest = Join-Path $data "terminal\$version"
     $incoming = "$dest.incoming"
@@ -106,7 +111,7 @@ try {
         try { Invoke-WebRequest -UseBasicParsing -Uri "$feed/test-trust.json" -OutFile $trust } catch { Remove-Item -Recurse -Force $incoming; Die 'the test feed has no test-trust.json' }
         $env:STRATA_UPDATE_TRUSTED_KEYS = $trust
     }
-    Write-Host "Checking the release's signature..."
+    Write-Host "Checking the folder's signed update feed with the Terminal just unpacked..."
     $strata = Join-Path $incoming 'bin\strata.cmd'
     $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'      # a native program's stderr note must not stop the script
     $out = & $strata update --check --no-engine --feed $feed 2>&1 | Out-String
@@ -117,7 +122,8 @@ try {
         Remove-Item -Recurse -Force $incoming
         Die "the release folder's signed feed could not be verified, so nothing was installed. The reason is printed above; if it names a newer feed already accepted here, use the newest release folder, or follow the step it gives. If you trust this source and see no such reason, ask its owner to publish a signed feed."
     }
-    Write-Host '  Signature ok.'
+    Write-Host '  Update feed ok: signed with a key this Terminal knows, so it can verify the engine and later updates.'
+    Write-Host "  The Terminal itself was checked only against this folder's own checksum, which is not signed: trust it as far as you trust $feed"
 
     if (Test-Path $dest) {
         try { Remove-Item -Recurse -Force $dest }

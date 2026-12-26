@@ -424,12 +424,9 @@ void* gtt_arena_alloc(uint64_t bytes, std::string& why) {
         why = "registered arena (HSA_USERPTR_FOR_PAGED_MEM is not 0: host buffers stay HMM-tracked)";
         return nullptr;
     }
-    int ndev = 0;   // two cards (tensor parallel / layer split): their K/V host copies take ~40-57 GiB of GTT at 1M
-    if (cudaGetDeviceCount(&ndev) != cudaSuccess) { (void) cudaGetLastError(); ndev = 0; }
-    if (ndev != 1) {
-        why = "registered arena (" + std::to_string(ndev) + " GPUs visible: the GTT is left to the K/V host copies)";
-        return nullptr;
-    }
+    // [claude 12-25] two cards too: this geometry's K/V host copies and parked streams stay below kGttMargin (256K cells: 3.3 GiB a card).
+    // The registered arena is no way out: with little free memory kcompactd moves its pages even when they are locked
+    // (vm.compact_unevictable_allowed=1, the kernel's default) and every move stops both cards (0.3-4.9 s under a mixed load)
     bool ok = false;
     const uint64_t limit = read_u64("/sys/module/ttm/parameters/pages_limit", ok) * 4096ull;
     if (!ok || limit == 0) { why = "registered arena (TTM pages_limit unreadable)"; return nullptr; }
@@ -1124,6 +1121,15 @@ LoadStats load_experts_ranges(const std::string& path, uint8_t* dst, const std::
     st.bytes = 0;
     for (uint64_t b : layer_bytes) st.bytes += b;
     if (threads < 1) threads = 1;
+    bool sound = chunk > 0 && layer_bytes.size() == layer_off.size();
+    for (size_t l = 0; sound && pad != nullptr && l < layer_bytes.size(); ++l)
+        sound = l < pad->blob.size() && l < pad->stride.size() && l < pad->dst_off.size() && (layer_bytes[l] == 0 || pad->blob[l] > 0);
+    if (!sound) {
+        st.seconds = -1.0;
+        st.ok = false;
+        st.error = "the pack's layer table has a size of 0";
+        return st;
+    }
 
     const auto t0 = std::chrono::steady_clock::now();
     std::vector<uint64_t> layer_hash((size_t) layers, 1469598103934665603ull);

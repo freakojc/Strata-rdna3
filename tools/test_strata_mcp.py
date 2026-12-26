@@ -633,6 +633,18 @@ class Helpers(unittest.TestCase):
         self.assertEqual({x["on_this_pc"] for x in small["sizes"]}, {"does not fit"})
         self.assertEqual(s.sizes_of(s.tables()[0], "unsloth")[-1], "Q8_0")      # the Unsloth Flash-Next sizes are untouched
 
+    def test_qwen36_context_is_setups_own(self):
+        """11-setup-mcp 4: 64K on a 24 GB card, where the Flash-Next rule says 128K."""
+        s = M.Strata()
+        with mock.patch.object(type(s), "hardware", lambda self, *a, **k: {"ram_gb": 128, "engine_vendor": "amd", "gpus": [
+                {"index": 0, "name": "RX 7900 XTX", "vram_gb": 24.0, "vendor": "amd", "usable": True}]}):
+            plan, args = M.Tools(s).install_plan("qwen36", "UD-Q4_K_XL", None, "no", None, None, None, None, None, None, None)
+        self.assertEqual(args[args.index("--context") + 1], "65536")
+
+    def test_the_draft_count_is_not_a_folder(self):
+        s = M.Strata()
+        self.assertEqual([str(d) for d in s.model_paths({"args": ["--mtp", "2", "--pack", "/x/pack"]})[1]], ["/x/pack"])
+
     def test_qwen36_install_plan(self):
         s = M.Strata(HERE.parent)
         s.hardware = lambda fresh=False: {"ram_gb": 64.0, "gpus": [{"index": 0, "name": "x", "vram_gb": 12.0, "usable": True, "vendor": "nvidia"}],
@@ -1011,6 +1023,41 @@ class DiskUsageTest(unittest.TestCase):
         self.blob(self.own / "Model-00003-of-00003.gguf", 10)
         desc = s.describe_config(s.configs()[0])
         self.assertEqual([m for m in desc["missing_files"] if m.endswith(".gguf")], [])
+
+
+    def test_deleting_a_model_in_parts_removes_every_part(self):
+        parts = [self.blob(self.data / "models" / "gyro-Gyro-S" / f"M-{i:05d}-of-00004.gguf", 1000 * i) for i in range(1, 5)]
+        self.write_config("m", ["--native", parts[0]])
+        s = M.Strata(self.root)
+        plan = s.removal_plan(s.configs()[0])
+        self.assertEqual(sorted(x["path"] for x in plan["remove"] if x["path"].endswith(".gguf")), parts)
+        self.assertGreaterEqual(plan["bytes"], 10_000)
+
+    def test_deleting_keeps_what_another_strata_folder_uses(self):
+        other = Path(self.tmp.name) / "second-install"
+        other.mkdir()
+        parts = [self.blob(self.data / "models" / "gyro-Gyro-S" / f"M-{i:05d}-of-00002.gguf", 100) for i in (1, 2)]
+        pack = self.data / "packs" / "swift-iq2_xs"
+        self.blob(pack / "experts.bin", 40)
+        args = ["--native", parts[0], "--pack", str(pack)]
+        self.write_config("m", args)
+        (other / "strata-m.json").write_text(json.dumps({"args": args}), encoding="utf-8")
+        s = M.Strata(self.root)
+        self.assertIn(str(pack), [x["path"] for x in s.removal_plan(s.configs()[0])["remove"]])    # nobody else known: its own
+        settings = Path(self.tmp.name) / "settings.json"
+        settings.write_text(json.dumps({"data_dir": str(self.data), "installs": [str(self.root), str(other)]}), encoding="utf-8")
+        plan = s.removal_plan(s.configs()[0])
+        self.assertEqual(sorted(x["path"] for x in plan["keep"]), sorted([*parts, str(pack)]))
+        self.assertEqual([Path(x["path"]).name for x in plan["remove"]], ["strata-m.json"])
+
+    def test_a_model_its_run_script_serves_is_not_deleted(self):
+        gguf = self.blob(self.data / "models" / "gyro-Gyro-S" / "m.gguf", 100)
+        (self.root / "strata-m.json").write_text(json.dumps({"args": ["--native", gguf], "model_name": "M", "port": 8123}), encoding="utf-8")
+        s = M.Strata(self.root)
+        with mock.patch.object(s, "probe", side_effect=lambda port, deep: {"model": "M"} if port == 8123 else None), \
+                self.assertRaisesRegex(M.ToolError, "running on port 8123"):
+            M.Tools(s).strata_remove(model="m", confirm=True)
+        self.assertTrue(Path(gguf).exists())
 
 
 class DraftLayerAndCancel(unittest.TestCase):

@@ -18,6 +18,9 @@
 // The legacy canonical projections use their explicit Q8_0/Q8_K activation images. The optional native
 // BF16 path affects only the scalar gate: it reads the original F32 input and uses pinned CUDA MMVF plus
 // an FP32 sigmoid. Native projection overrides independently select CUDA Q8_1 MMVQ and FP32 SwiGLU.
+#include "strata/kernels/launch_fail.hpp"
+#include "strata/kernels/kacq.cuh"
+#include "strata/kernels/own_dispatch_mark.hpp"
 #include "strata/kernels/shared_expert.hpp"
 #include "strata/kernels/fuse_decode.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
@@ -178,7 +181,7 @@ __global__ void sigmoid_scale_rows_kernel(float* __restrict__ out, const float* 
     }
 }
 
-__global__ void sigmoid_scale_rows_vec4_kernel(float4* __restrict__ out4, const float* __restrict__ g, int n4) {
+__global__ void sigmoid_scale_rows_vec4_kernel(float4* __restrict__ out4, const float* __restrict__ g, int n4) { STRATA_KACQ();
     const int t = blockIdx.y;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n4) {
@@ -218,9 +221,71 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
     const bool gate_deferred = (lfuse & 1) != 0, pair = (lfuse & 2) != 0;
 #if __has_include("strata/core/geometry_selected.hpp")
     if (n_tok > 16) {   // [claude 12-15] W32: 17..32 rows in 16-row calls (each row as before)
+        // [claude 12-24] the two 16-row parts side by side, stage by stage (own_dispatch_mark), not one after the other: the second
+        // part's five launches made the card with the shared expert ~24 us a layer later at 32 rows (d974).  The same launches on the
+        // same rows; the SwiGLU's q8_1 image of the second part behind the first's.  STRATA_SHEXP_PARTS=0: one part after the other.
+        static const bool parts = [] {
+            const char* v = std::getenv("STRATA_SHEXP_PARTS"); const char* b = std::getenv("STRATA_DEC_BATCH");
+            return !(v && v[0] == '0') && (b == nullptr || std::atoi(b) != 0);
+        }();
+        const bool native_g = shared_expert_native_bf16_enabled();
+        if (parts && n_tok <= 32 && x && x_q8_1_ready && nw.q8_1 && stream && !gate_deferred && !pair && native_g && fused_swiglu_q81_enabled() &&
+            nw.gate_type == 8 && nw.up_type == 8 && nw.down_type == 8) {
+            cudaStream_t cs = (cudaStream_t) stream;
+            const int n0 = 16, n1 = n_tok - 16;
+            const uint8_t* xq = (const uint8_t*) x_q8_1_ready;
+            const size_t xb = (size_t) (n_embd / 32) * 36, qb = (size_t) (n_ff / 32) * 36;
+            uint8_t* hq = (uint8_t*) nw.q8_1;
+            // [claude 12-25] the matrices take up to 32 rows in one launch (q80w::kern32, the same sums a row), so three of the launches go:
+            // a wide launch costs less than two side by side.  STRATA_SHEXP_WIDE=0: the two parts
+            static const bool wide = [] { const char* v = std::getenv("STRATA_SHEXP_WIDE"); return !(v && v[0] == '0'); }();
+            if (wide) {
+                native_mmvq(nw.gate_type, nw.gate_data, xq, gate, (int) n_embd, (int) n_ff, n_tok, stream);
+                own_dispatch_mark(cs);
+                native_mmvq(nw.up_type, nw.up_data, xq, up, (int) n_embd, (int) n_ff, n_tok, stream);
+                own_dispatch_mark(cs);
+                bf16_gemv_fp32_mmvf_multi(x, n_embd, gate_inp_bf16, g, 1, n_embd, 1, n0, stream);
+                own_dispatch_mark(cs);
+                bf16_gemv_fp32_mmvf_multi(x + n0 * n_embd, n_embd, gate_inp_bf16, g + n0, 1, n_embd, 1, n1, stream);
+                native_swiglu_quantize_q8_1(gate, up, hq, (int) n_ff, n0, stream);
+                own_dispatch_mark(cs);
+                native_swiglu_quantize_q8_1(gate + n0 * n_ff, up + n0 * n_ff, hq + n0 * qb, (int) n_ff, n1, stream);
+                native_mmvq(nw.down_type, nw.down_data, hq, out, (int) n_ff, (int) n_embd, n_tok, stream);
+            } else {
+                native_mmvq(nw.gate_type, nw.gate_data, xq, gate, (int) n_embd, (int) n_ff, n0, stream);
+                own_dispatch_mark(cs);
+                native_mmvq(nw.up_type, nw.up_data, xq, up, (int) n_embd, (int) n_ff, n0, stream);
+                own_dispatch_mark(cs);
+                native_mmvq(nw.gate_type, nw.gate_data, xq + n0 * xb, gate + n0 * n_ff, (int) n_embd, (int) n_ff, n1, stream);
+                own_dispatch_mark(cs);
+                native_mmvq(nw.up_type, nw.up_data, xq + n0 * xb, up + n0 * n_ff, (int) n_embd, (int) n_ff, n1, stream);
+                own_dispatch_mark(cs);
+                bf16_gemv_fp32_mmvf_multi(x, n_embd, gate_inp_bf16, g, 1, n_embd, 1, n0, stream);
+                own_dispatch_mark(cs);
+                bf16_gemv_fp32_mmvf_multi(x + n0 * n_embd, n_embd, gate_inp_bf16, g + n0, 1, n_embd, 1, n1, stream);
+                native_swiglu_quantize_q8_1(gate, up, hq, (int) n_ff, n0, stream);
+                own_dispatch_mark(cs);
+                native_swiglu_quantize_q8_1(gate + n0 * n_ff, up + n0 * n_ff, hq + n0 * qb, (int) n_ff, n1, stream);
+                native_mmvq(nw.down_type, nw.down_data, hq, out, (int) n_ff, (int) n_embd, n0, stream);
+                own_dispatch_mark(cs);
+                native_mmvq(nw.down_type, nw.down_data, hq + n0 * qb, out + n0 * n_embd, (int) n_ff, (int) n_embd, n1, stream);
+            }
+            if (nw.beside != nullptr && nw.beside_done != nullptr && !*nw.beside_done) {
+                own_dispatch_mark(cs);
+                nw.beside(nw.beside_arg);
+                *nw.beside_done = true;
+            }
+            if (nw.gate_left != nullptr) *nw.gate_left = true;
+            else launch_sigmoid_scale_rows(out, g, (int) n_embd, n_tok, cs);
+            const cudaError_t e = cudaGetLastError();
+            if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi: ") + cudaGetErrorString(e));
+            return;
+        }
+        NativeSharedWeights nwp = nw;
+        nwp.gate_left = nullptr;   // (one answer for all the parts: theirs could differ)
         for (int c0 = 0; c0 < n_tok; c0 += 16)
             shared_expert_multi(n_tok - c0 < 16 ? n_tok - c0 : 16, x ? x + (size_t) c0 * n_embd : nullptr, x_bf16 ? x_bf16 + (size_t) c0 * n_embd : nullptr,
-                                nw, gate_inp_bf16, gate + (size_t) c0 * n_ff, up + (size_t) c0 * n_ff, g ? g + c0 : nullptr, out + (size_t) c0 * n_embd,
+                                nwp, gate_inp_bf16, gate + (size_t) c0 * n_ff, up + (size_t) c0 * n_ff, g ? g + c0 : nullptr, out + (size_t) c0 * n_embd,
                                 n_embd, n_ff, stream,
                                 x_q8_1_ready ? (const void*) ((const uint8_t*) x_q8_1_ready + (size_t) c0 * (size_t) (n_embd / 32) * 36) : nullptr, lfuse);
         return;
@@ -312,8 +377,28 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
     if (!rpair && !(pair && nw.gate_type == nw.up_type &&
           native_mmvq_pair(nw.gate_type, nw.gate_data, nw.up_data, x_q8_1, gate, up, (int) n_embd, (int) n_ff, n_tok, stream))) {
         native_mmvq(nw.gate_type, nw.gate_data, x_q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
+#if __has_include("strata/core/geometry_selected.hpp")
+        own_dispatch_mark(cs);   // (up beside gate)
+#endif
         native_mmvq(nw.up_type, nw.up_data, x_q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
     }
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude 12-24] the scalar gate's projection beside them: it reads x and its weight only
+    static const bool batch_g = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
+    const bool g_early = !gate_deferred && native_bf16 && batch_g && n_tok > 1;
+    if (g_early && nw.pair != nullptr && nw.pair_done != nullptr && fused_swiglu_q81_enabled()) {
+        own_dispatch_mark(cs);
+        nw.pair(nw.pair_arg, 0);
+        nw.pair(nw.pair_arg, 1);     // (waits for everything above; the scalar gate and the SwiGLU run beside it)
+        own_dispatch_mark(cs);
+        bf16_gemv_fp32_mmvf_multi(x, n_embd, gate_inp_bf16, g, 1, n_embd, 1, n_tok, stream);
+        own_dispatch_mark(cs);
+        *nw.pair_done = 3;
+    } else if (g_early) {
+        own_dispatch_mark(cs);
+        bf16_gemv_fp32_mmvf_multi(x, n_embd, gate_inp_bf16, g, 1, n_embd, 1, n_tok, stream);
+    }
+#endif
     const int n = (int) (n_ff * n_tok);
     if (fused_swiglu_q81_enabled()) {
         native_swiglu_quantize_q8_1(gate, up, nw.q8_1, (int) n_ff, n_tok, stream);
@@ -322,6 +407,13 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
         native_quantize_q8_1(gate, nw.q8_1, (int) n_ff, n_tok, stream);
     }
     native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (!gate_deferred && nw.beside != nullptr && nw.beside_done != nullptr && !*nw.beside_done) {
+        own_dispatch_mark(cs);
+        nw.beside(nw.beside_arg);
+        *nw.beside_done = true;
+    }
+#endif
     if (gate_deferred) {   // the caller computed g (raw) with the router and scales `out` in the combine
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi: ") + cudaGetErrorString(e));
@@ -329,7 +421,14 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
     }
     static const bool batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
     if (native_bf16 && batch && n_tok > 1) {   // one gemv for all rows (outputs identical), fused sigmoid+scale
+#if __has_include("strata/core/geometry_selected.hpp")
+        if (!g_early)
+#endif
         bf16_gemv_fp32_mmvf_multi(x, n_embd, gate_inp_bf16, g, 1, n_embd, 1, n_tok, stream);
+#if __has_include("strata/core/geometry_selected.hpp")
+        if (nw.gate_left != nullptr) *nw.gate_left = true;
+        else
+#endif
         launch_sigmoid_scale_rows(out, g, (int) n_embd, n_tok, cs);
     } else if (native_bf16 && n_tok == 1) {
         bf16_gemv_fp32_mmvf(x, gate_inp_bf16, g, n_embd, 1, stream);
@@ -382,9 +481,8 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
         if (native_down) native_mmvq_weight_bytes(native->down_type, (int) n_ff, (int) n_embd);
     }
     if (scratch == nullptr) {
-        std::fprintf(stderr, "shared_expert: scratch is null; the caller owns it "
+        strata::kernels::launch_failed("shared_expert: scratch is null; the caller owns it "
                              "(see shared_expert_scratch_bytes)\n");
-        std::exit(1);
     }
     // CARVED FROM THE CALLER'S SCRATCH.  This used to be four `cudaMalloc`s and four `cudaFree`s per call, which
     // is illegal during stream capture AND a token-path allocation - P2.T10 forbids both.
@@ -454,9 +552,8 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
             native_quantize_q8_1(gate, native->q8_1, (int) n_ff, 1, stream);
         } else if (down_form.act_kind == 1) {
             if (n_ff % 256 != 0) {
-                std::fprintf(stderr, "shared_expert: the down weight wants Q8_K but n_ff %lld is not a multiple "
+                strata::kernels::launch_failed("shared_expert: the down weight wants Q8_K but n_ff %lld is not a multiple "
                                      "of 256; Q8_K is structurally impossible here\n", (long long) n_ff);
-                std::exit(1);
             }
             quantize_q8_K(gate, h_q8k, n_ff, stream);
         } else {
@@ -468,9 +565,8 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
             native_quantize_q8_1(gate, native->q8_1, (int) n_ff, 1, stream);
         } else if (down_form.act_kind == 1) {
             if (n_ff % 256 != 0) {
-                std::fprintf(stderr, "shared_expert: the down weight wants Q8_K but n_ff %lld is not a multiple "
+                strata::kernels::launch_failed("shared_expert: the down weight wants Q8_K but n_ff %lld is not a multiple "
                                      "of 256; Q8_K is structurally impossible here\n", (long long) n_ff);
-                std::exit(1);
             }
             quantize_q8_K(gate, h_q8k, n_ff, stream);
         } else {
@@ -482,9 +578,8 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
         native_quantize_q8_1(gate, native->q8_1, (int) n_ff, 1, stream);
     } else if (down_form.act_kind == 1) {
         if (n_ff % 256 != 0) {
-            std::fprintf(stderr, "shared_expert: the down weight wants Q8_K but n_ff %lld is not a multiple "
+            strata::kernels::launch_failed("shared_expert: the down weight wants Q8_K but n_ff %lld is not a multiple "
                                  "of 256; Q8_K is structurally impossible here\n", (long long) n_ff);
-            std::exit(1);
         }
         swilu_quantize_q8_K(gate, up, gate, n_ff, 0, h_q8k, stream);
     } else {
@@ -529,9 +624,8 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
             native_mmvq(native->down_type, native->down_data, native->q8_1, out, (int) n_ff, (int) n_embd, 1, stream);
         } else if (down_form.act_kind == 1) {
             if (n_ff % 256 != 0) {
-                std::fprintf(stderr, "shared_expert: the down weight wants Q8_K but n_ff %lld is not a multiple "
+                strata::kernels::launch_failed("shared_expert: the down weight wants Q8_K but n_ff %lld is not a multiple "
                                      "of 256; Q8_K is structurally impossible here\n", (long long) n_ff);
-                std::exit(1);
             }
             quantize_q8_K(gate, h_q8k, n_ff, stream);
             gemv(down_form, down_codes, down_scales, down_off, h_q8_0, h_q8k, out, n_ff, n_embd);
@@ -561,8 +655,7 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
     if (stream == nullptr) {
         const cudaError_t e = cudaDeviceSynchronize();
         if (e != cudaSuccess) {
-            std::fprintf(stderr, "shared_expert: %s\n", cudaGetErrorString(e));
-            std::exit(1);
+            strata::kernels::launch_failed("shared_expert: %s\n", cudaGetErrorString(e));
         }
     }
 }
@@ -573,8 +666,7 @@ void moe_combine(const float* parts, const float* weights, const float* shared, 
     // k > 64 is refused rather than truncated: silently summing the first 64 of a longer list would be a
     // wrong answer that looks like a right one, and no geometry in this artifact comes close to it.
     if (k > 64) {
-        std::fprintf(stderr, "moe_combine: k = %lld exceeds 64\n", (long long) k);
-        std::exit(1);
+        strata::kernels::launch_failed("moe_combine: k = %lld exceeds 64\n", (long long) k);
     }
     const unsigned grid = (unsigned) ((n_embd + THREADS - 1) / THREADS);
     moe_combine_kernel<<<grid, THREADS, 0, (cudaStream_t) stream>>>(parts, weights, shared, y, (int) n_embd,
@@ -582,8 +674,7 @@ void moe_combine(const float* parts, const float* weights, const float* shared, 
     if (stream == nullptr) {
         const cudaError_t e = cudaDeviceSynchronize();
         if (e != cudaSuccess) {
-            std::fprintf(stderr, "moe_combine: %s\n", cudaGetErrorString(e));
-            std::exit(1);
+            strata::kernels::launch_failed("moe_combine: %s\n", cudaGetErrorString(e));
         }
     }
 }

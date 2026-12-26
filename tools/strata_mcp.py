@@ -590,13 +590,23 @@ class Strata:
             return Path(os.environ.get("APPDATA") or Path.home() / "AppData" / "Roaming") / "Strata" / "settings.json"
         return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "strata" / "settings.json"
 
-    def data_dir(self) -> Path:
+    def settings(self) -> dict:
         try:
             s = json.loads(self.settings_path().read_text(encoding="utf-8"))
         except (OSError, ValueError):
             s = {}
-        d = s.get("data_dir") if isinstance(s, dict) else None
+        return s if isinstance(s, dict) else {}
+
+    def data_dir(self) -> Path:
+        d = self.settings().get("data_dir")
         return Path(d) if d else self.root.parent / "Strata-data"
+
+    def other_folders(self) -> list[Path]:
+        """The other Strata folders on this PC: they can share this one's data folder (setup.other_installs)."""
+        settings, setup = self.settings(), self.setup_module()
+        cands = [p for p in settings.get("installs") or [] if isinstance(p, str)]
+        cands += setup.other_installs(settings) if hasattr(setup, "other_installs") else []
+        return [p for p in dict.fromkeys(norm(c) for c in cands) if p != norm(self.root) and p.is_dir()]
 
     def allowed_roots(self) -> list[Path]:
         return [norm(self.root), norm(self.data_dir())]
@@ -632,8 +642,8 @@ class Strata:
         self.children = [p for p in self.children if p.poll() is None]
 
     # ---- what is installed
-    def configs(self) -> list[Path]:
-        return sorted((p for p in self.root.glob("strata-*.json") if not p.name.endswith(".shared-settings.json")),
+    def configs(self, folder: Path | None = None) -> list[Path]:
+        return sorted((p for p in (folder or self.root).glob("strata-*.json") if not p.name.endswith(".shared-settings.json")),
                       key=lambda p: p.stat().st_mtime, reverse=True)   # #346: the Chat settings file is no config
 
     @staticmethod
@@ -678,11 +688,14 @@ class Strata:
     DIR_FLAGS = ("--pack", "--mtp")
 
     def model_paths(self, cfg: dict) -> tuple[list, list]:
-        """(the GGUF files, the folders) a run config names: --native/--ple-gguf/... and --pack/--mtp, plus any other .gguf."""
+        """(the GGUF files, the folders) a run config names: --native/--ple-gguf/... and --pack/--mtp, plus any other .gguf.  Of a
+        GGUF in parts, of which it names the first, every part."""
         a = [x for x in (cfg.get("args") or []) if isinstance(x, str)]
         files = [Path(a[i + 1]) for i, x in enumerate(a[:-1]) if x in self.FILE_FLAGS]
         files += [Path(x) for x in a if x.lower().endswith(".gguf")]
-        dirs = [Path(a[i + 1]) for i, x in enumerate(a[:-1]) if x in self.DIR_FLAGS]
+        for m in [m for m in (SHARD_NAME.match(str(f)) for f in files) if m]:
+            files += [Path(f"{m.group(1)}-{i:05d}-of-{m.group(3)}.gguf") for i in range(1, int(m.group(3)) + 1)]
+        dirs = [Path(a[i + 1]) for i, x in enumerate(a[:-1]) if x in self.DIR_FLAGS and not a[i + 1].isdigit()]      # (`--mtp 2`: layers)
         seen, once = set(), []
         for f in files:                                 # one file named by several flags is still one file
             if norm(f) not in seen:
@@ -731,10 +744,6 @@ class Strata:
         vis = cfg.get("vision")
         if isinstance(vis, dict) and isinstance(vis.get("mmproj"), str):
             paths.append(Path(vis["mmproj"]))
-        for f in list(paths):                           # the other parts of a multi-part file
-            m = SHARD_NAME.match(str(f))
-            if m:
-                paths += [Path(f"{m.group(1)}-{i:05d}-of-{m.group(3)}.gguf") for i in range(1, int(m.group(3)) + 1)]
         for d in dirs:
             for base, _sub, names in os.walk(d):
                 paths += [Path(base) / n for n in names]
@@ -768,11 +777,12 @@ class Strata:
 
     def removal_plan(self, config: Path) -> dict:
         """What deleting this model removes and what it keeps. A file or folder another installed model's config still names
-        (the shared MTP draft, a shared PLE shard) is kept; so is anything outside Strata's own folders."""
+        (the shared MTP draft, a shared PLE shard) is kept, in this Strata folder or another one that uses the same data folder; so is
+        anything outside Strata's own folders."""
         cfg = self.read_config(config)
         files, dirs = self.model_paths(cfg)
         used_files, used_dirs = set(), set()
-        for other in self.configs():
+        for other in [c for folder in (self.root, *self.other_folders()) for c in self.configs(folder)]:
             if norm(other) == norm(config):
                 continue
             f, d = self.model_paths(self.read_config(other))
@@ -1017,6 +1027,17 @@ class Strata:
         vendor = hw.get("engine_vendor")
         return [g for g in hw.get("gpus", []) if g.get("usable") and (not vendor or not g.get("vendor") or g.get("vendor") == vendor)]
 
+    def context_for_cards(self, usable: list) -> int:
+        """The recommended context for the cards a start uses, before the RAM rules (strata_control/gpu_fit.py: setup's rule too)."""
+        vram = max((g["vram_gb"] for g in usable), default=12)
+        try:
+            if str(self.src) not in sys.path:
+                sys.path.insert(0, str(self.src))
+            from strata_control import gpu_fit
+        except ImportError:                             # this Strata folder does not carry it
+            return 32768 if vram < 14 else 65536 if vram < 20 else 131072
+        return gpu_fit.context_for(gpu_fit.context_card_gb(usable) or vram)
+
     # ---- a Mac (Apple Silicon): unified memory, the Metal engine.  The rules are strata_control/mac_fit.py's (the same module
     # metal/setup_mac.py uses), so the app, the Terminal and a Mac that builds the engine itself judge a model the same way.
     def mac(self):
@@ -1176,7 +1197,7 @@ class Strata:
             return {"family": None, "model": None, "why": f"{ram:.0f} GB of RAM: Strata needs 32 GB or more "
                                                           "(the smallest model, the Coder, keeps ~23 GB of experts in "
                                                           "RAM)"}
-        ctx = 32768 if vram < 14 else 65536 if vram < 20 else 131072
+        ctx = self.context_for_cards(usable)
         # #3425: the tiers count RAM + VRAM together, but the desktop keeps about 10 GB of the RAM and the card keeps ~6 GB for
         # its dense weights, so a PC at the floor of its tier reads part of the experts from the SSD at every answer.  Said
         # plainly beside the pick (the same arithmetic as the app's "This computer" card); the pick itself stays the owner's tier.
@@ -2005,6 +2026,10 @@ class Tools:
             tracked = s.tracked_server()
             if tracked and not tracked.get("ended") and tracked.get("model") == plan["model"]:
                 raise ToolError("this model is running: stop it first")
+            cfg = s.read_config(config)                 # started by its run script, or by another program
+            name, port = cfg.get("model_name"), cfg.get("port", DEFAULT_PORT)
+            if name and (s.probe(int(port), deep=False) or {}).get("model") == name:
+                raise ToolError(f"this model is running on port {port}: stop it first")
             failed = []
             # The plan can list a folder and files inside it, or a file that is already gone (an earlier delete, a file moved by hand):
             # a path that is not there is already removed, not an error. Only what is still there afterwards counts as a failure.
@@ -2020,7 +2045,6 @@ class Tools:
                 except OSError as e:
                     if p.exists() or p.is_symlink():
                         failed.append(f"{p.name}: {e}")
-            files, dirs = s.model_paths(s.read_config(config)) if config.exists() else ([], [])
             for p in {x.parent for x in [Path(i["path"]) for i in plan["remove"]] if x.suffix == ".gguf"}:
                 try:
                     p.rmdir()                           # the model's own folder, when nothing else is in it
@@ -2144,7 +2168,8 @@ class Tools:
         if context is None:
             usable = s.engine_gpus(hw)
             vram = max((g["vram_gb"] for g in usable), default=12)
-            context = 32768 if vram < 14 else 65536 if vram < 20 else 131072
+            own = (getattr(s.setup_module(), "OWN_PATH_FAMILIES", None) or {}).get(family)
+            context = s.setup_module().own_path_context(own, vram) if own else s.context_for_cards(usable)      # setup's own rule for each
             if md.get("budget") and (not hasattr(s.setup_module(), "unsloth_budget") or
                                                 s.setup_module().unsloth_budget(model, hw.get("ram_gb") or 0.0)):
                 context = 8192 if vram < 14 else 32768

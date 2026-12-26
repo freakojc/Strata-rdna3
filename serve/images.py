@@ -25,17 +25,22 @@ The config's "images" section (written by setup --images, tools/image/install.py
 """
 from __future__ import annotations
 
+import atexit
 import base64
 import contextlib
+import mmap
 import os
 import random
 import re
 import secrets
+import shutil
 import subprocess
 import tempfile
 import threading
 import time
 from pathlib import Path
+
+from strata_control import procs
 
 # Qwen-Image-2.1-Turbo's own schedule (model_index.json "sample_sigmas") plus the terminal 0, as Unsloth's card passes
 # it to sd-cli; it is an 8-step schedule, so another step count leaves the schedule to sd.cpp
@@ -166,6 +171,69 @@ def need_mib(cfg: dict, width: int, height: int) -> int:
     return (files + work) >> 20
 
 
+def prompt_by_file(cmd: list[str], exe: str, prompt: str, work: Path) -> list[str]:
+    """The command with the prompt in a file of the job's folder (0700): a command line can be read by every user of the computer.  An sd-cli
+    from before --prompt-file keeps -p."""
+    try:
+        with open(exe, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:
+            known = m.find(b"--prompt-file") >= 0
+    except (OSError, ValueError):
+        known = False
+    if not known or "-p" not in cmd:
+        return cmd
+    path = work / "prompt.txt"
+    path.write_bytes(prompt.encode("utf-8", "replace"))
+    i = cmd.index("-p")
+    return [*cmd[:i], "--prompt-file", str(path), *cmd[i + 2:]]
+
+
+def without_prompt(text: str, prompt: str) -> str:
+    """A log's text for the console and the engine's log: a prompt sd-cli repeats does not go there."""
+    for part in sorted({prompt, prompt.strip(), *(x.strip() for x in prompt.splitlines())}, key=len, reverse=True):
+        if len(part) >= 4:
+            text = text.replace(part, "[prompt]")
+    return text
+
+
+TEMP_PREFIX = "strata-images-"
+# what a server leaves in the folder of its images while it works, named with its process id: a saved conversation and a job's folder
+WORK_NAME = re.compile(r"^(?:llm-session-(?:(\d+)-)?[0-9a-f]{12}\.bin|job-(?:(\d+)-)?[A-Za-z0-9_]{8})$")
+
+
+def _abandoned(path: Path, pid: str | None) -> bool:
+    """The server that wrote `path` is gone (no id: a version that did not write one, and it never came back to such a file)."""
+    if pid is None:
+        return True
+    if procs.start_token(int(pid)) is None:
+        return True
+    started = procs.started_epoch(int(pid))
+    with contextlib.suppress(OSError):
+        return started is not None and started > path.stat().st_mtime + 2       # the id is a younger process's now (in a container: ours)
+    return False
+
+
+def sweep(folder: Path) -> None:
+    """Remove what servers that ended without cleaning up left: they hold conversations.  Pictures of `folder` stay, whole
+    temporary folders of such servers go."""
+    for p in list(folder.iterdir()):
+        m = WORK_NAME.match(p.name)
+        if m and _abandoned(p, m.group(1) or m.group(2)):
+            _remove(p)
+    for p in Path(tempfile.gettempdir()).glob(TEMP_PREFIX + "*"):
+        m = re.match(r"(\d+)-", p.name[len(TEMP_PREFIX):])
+        own = not hasattr(os, "getuid") or p.lstat().st_uid == os.getuid()
+        if m and p != folder and own and p.is_dir() and not p.is_symlink() and _abandoned(p, m.group(1)):
+            _remove(p)
+
+
+def _remove(p: Path) -> None:
+    if p.is_dir() and not p.is_symlink():
+        shutil.rmtree(p, ignore_errors=True)
+    else:
+        with contextlib.suppress(OSError):
+            p.unlink()
+
+
 class ImageGen:
     """One sd-cli process per request, one request at a time (the service's turn, gpu_turn)."""
 
@@ -184,13 +252,30 @@ class ImageGen:
         self.model = self.cfg.get("model_name") or MODEL_NAME
         self.log = log
         out = self.cfg.get("out_dir")
-        self.dir = Path(out) if out else Path(tempfile.mkdtemp(prefix="strata-images-"))
+        self.dir = Path(out) if out else Path(tempfile.mkdtemp(prefix=f"{TEMP_PREFIX}{os.getpid()}-"))
         self.dir.mkdir(parents=True, exist_ok=True)
+        self.own_dir = not out                     # a temporary folder: it goes with the server
+        self.sessions: set[str] = set()            # conversations on disk, waiting for the engine's next start
+        try:
+            sweep(self.dir)
+        except OSError:
+            pass
+        atexit.register(self.close)
         self.keep_files = int(self.cfg.get("keep_files") or 64)
         self.lock = threading.Lock()              # one sd-cli at a time even when the service's turn is not taken
         self.totals = {"images": 0, "jobs": 0, "seconds": 0.0, "failed": 0}
         self.last = None                           # the last job's figures (/v1/status)
         self.progress = None                       # (step, steps) of the running job
+
+    def close(self) -> None:
+        """The server ends: no conversation and no temporary folder stays."""
+        for path in list(self.sessions):
+            _remove(Path(path))
+        self.sessions.clear()
+        for path in self.dir.glob(f"job-{os.getpid()}-*"):
+            _remove(path)
+        if self.own_dir:
+            _remove(self.dir)
 
     def missing(self) -> list[str]:
         return [self.cfg[k] for k in ("exe", "diffusion_model", "vae", "llm") if not Path(self.cfg[k]).exists()]
@@ -221,9 +306,16 @@ class ImageGen:
     def run(self, job: dict, cancel: threading.Event | None = None) -> tuple[list[bytes], dict]:
         """Run sd-cli for `job` (parse_request's dict) -> (the PNG files' bytes in order, figures).  The caller holds
         the GPU turn.  ImageJobFailed when sd-cli fails, times out or is cancelled."""
-        work = Path(tempfile.mkdtemp(prefix="job-", dir=self.dir))
+        work = Path(tempfile.mkdtemp(prefix=f"job-{os.getpid()}-", dir=self.dir))
+        try:
+            return self._run(job, cancel, work)
+        finally:
+            self.progress = None
+            _remove(work)
+
+    def _run(self, job: dict, cancel: threading.Event | None, work: Path) -> tuple[list[bytes], dict]:
         pattern = str(work / "img_%d.png")
-        cmd = sd_cli_args(self.cfg, job, pattern)
+        cmd = prompt_by_file(sd_cli_args(self.cfg, job, pattern), str(self.cfg["exe"]), job["prompt"], work)
         timeout = float(self.cfg.get("timeout_s") or 3600)
         logf = work / "sd-cli.log"
         t0 = time.monotonic()
@@ -260,24 +352,16 @@ class ImageGen:
                     proc.wait(timeout=30)
                 reader.join(timeout=10)
         secs = time.monotonic() - t0
-        self.progress = None
         log = logf.read_text(encoding="utf-8", errors="replace")
         outs = [work / f"img_{i}.png" for i in range(job["n"])]
-        try:
-            if why or proc.returncode != 0 or not all(p.is_file() for p in outs):
-                self.totals["failed"] += 1
-                tail = "\n".join(log.strip().splitlines()[-12:])
-                what = why or (f"sd-cli exited with code {proc.returncode}" if proc.returncode
-                               else "sd-cli wrote no image")
-                self._say(f"image job failed: {what}\n{tail}")
-                raise ImageJobFailed(f"{what}; the end of its log:\n{tail}")
-            images = [p.read_bytes() for p in outs]
-        finally:
-            for p in work.iterdir():
-                with contextlib.suppress(OSError):
-                    p.unlink()
-            with contextlib.suppress(OSError):
-                work.rmdir()
+        if why or proc.returncode != 0 or not all(p.is_file() for p in outs):
+            self.totals["failed"] += 1
+            tail = "\n".join(log.strip().splitlines()[-12:])
+            what = why or (f"sd-cli exited with code {proc.returncode}" if proc.returncode
+                           else "sd-cli wrote no image")
+            self._say(f"image job failed: {what}\n{without_prompt(tail, job['prompt'])}")
+            raise ImageJobFailed(f"{what}; the end of its log:\n{tail}")
+        images = [p.read_bytes() for p in outs]
         figures = {"seconds": round(secs, 2), "steps": job["steps"], "n": job["n"],
                    "size": f"{job['width']}x{job['height']}", "seed": job["seed"],
                    "backend": self.cfg.get("backend"), "quant": self.cfg.get("quant")}
@@ -353,12 +437,6 @@ def engine_elastic(eng) -> bool:
     return "--vram-elastic" in (args or [])
 
 
-def _client_gone(svc) -> Exception:
-    """The server module's ClientGone (it may run as __main__, so not imported by name)."""
-    import sys
-    return getattr(sys.modules.get(type(svc).__module__), "ClientGone", RuntimeError)()
-
-
 @contextlib.contextmanager
 def gpu_turn(svc, gen: ImageGen, job: dict, cancel: threading.Event | None = None):
     """The image job's turn on the GPU: the service's FIFO (and, with parallel requests, the engine's control lines
@@ -371,23 +449,15 @@ def gpu_turn(svc, gen: ImageGen, job: dict, cancel: threading.Event | None = Non
             with svc.status_lock:
                 svc.status["queued"] -= 1
             queued = False
-            ctl = getattr(svc.engine, "ctl", None) if getattr(svc.engine, "batch", 0) else None
-            if ctl is not None:
-                while not ctl.acquire(timeout=0.25):
-                    if cancel is not None and cancel.is_set():
-                        raise _client_gone(svc)
-            try:
-                if ctl is not None:                   # running parallel requests finish first
-                    while getattr(svc, "live_reqs", None):
-                        if cancel is not None and cancel.is_set():
-                            raise _client_gone(svc)
-                        time.sleep(0.25)
+            with svc.engine_alone(cancel) as give_lines_back:      # running parallel requests finish first
                 need = need_mib(gen.cfg, job["width"], job["height"])
                 policy = resolve_policy(svc, gen, need)
                 with svc.status_lock:
                     svc.status.update(busy=True, phase="generating an image", started=time.time(),
                                       first_token=None, prompt_tokens=None, generated=None, max_tokens=None)
                 restore = _make_room(svc, gen, policy, need)
+                if policy == "unload":
+                    give_lines_back()                 # nothing runs, and the next start tests itself over them
                 try:
                     yield policy
                 finally:
@@ -395,9 +465,6 @@ def gpu_turn(svc, gen: ImageGen, job: dict, cancel: threading.Event | None = Non
                     with svc.status_lock:
                         svc.status["busy"] = False
                     svc.last_request_at = time.time()
-            finally:
-                if ctl is not None:
-                    ctl.release()
     finally:
         if queued:
             with svc.status_lock:
@@ -418,7 +485,8 @@ def _make_room(svc, gen: ImageGen, policy: str, need: int):
     if policy == "unload":
         saved = None
         if hasattr(eng, "session_file") and not getattr(eng, "batch", 0):
-            path = str(gen.dir / f"llm-session-{secrets.token_hex(6)}.bin")
+            path = str(gen.dir / f"llm-session-{os.getpid()}-{secrets.token_hex(6)}.bin")
+            gen.sessions.add(path)              # from before the write: a stop in the middle removes it too
             try:
                 r = eng.session_file("save", path)
                 saved = path
@@ -466,3 +534,5 @@ def restore_session(svc) -> None:
     finally:
         with contextlib.suppress(OSError):
             os.unlink(path)
+        if svc.images is not None:
+            svc.images.sessions.discard(path)

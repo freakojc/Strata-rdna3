@@ -7,6 +7,8 @@ engine version it needs, one GPU, no images.  Mocked - no GPU, no downloads, not
 """
 from __future__ import annotations
 
+import os
+os.environ.setdefault("STRATA_TEST_NVIDIA", "1")    # this fork stops on NVIDIA cards; the shared NVIDIA code stays tested through this switch
 import contextlib
 import hashlib
 import io
@@ -286,6 +288,34 @@ class Main(Base):
         self.assertNotIn("has not been run on AMD cards yet", out)
         self.assertIn("RAM budget: 40 GiB of UD-Q4_K_XL's experts", out)
 
+    def test_two_amd_cards_are_offered_together(self):
+        two = [{"index": i, "name": "AMD Radeon RX 7900 XT", "vram_gb": 19.98, "arch": "gfx1100", "driver": "amdgpu", "vendor": "amd"} for i in (0, 1)]
+        engines = (mock.patch.object(setup, "get_prebuilt_hip", lambda *a, **k: self.t / "engine"),
+                   mock.patch.object(setup, "build_engine_hip", lambda *a, **k: self.t / "engine"),
+                   mock.patch.object(setup, "WIN", False), mock.patch.object(setup, "is_mac", lambda: False, create=True))
+        argv = ["--context", "8192", "--backend", "hip", "--vision", "no"]
+        with contextlib.ExitStack() as st:
+            for e in engines:
+                st.enter_context(e)
+            for answers, gpu in (({}, [0, 1]), ({"together?": "n"}, 0), (None, 0)):
+                code, out, cfg = self.main(argv, amd=two, ram=251.0, answers=answers)
+                self.assertEqual(code, 0, out)
+                self.assertEqual(sorted(cfg["gpu"]) if isinstance(gpu, list) else cfg.get("gpu"), gpu, answers)
+                self.assertEqual(sum("together?" in q for q in self.asked), 0 if answers is None else 1)
+                if answers is None:
+                    self.assertRegex(out, "--gpus (0,1|1,0)")
+
+    def test_the_hipblaslt_table_keeps_the_models_own_switches(self):
+        xtx = [{"index": 0, "name": "AMD Radeon RX 7900 XTX", "vram_gb": 24.0, "arch": "gfx1100", "driver": "amdgpu"}]
+        with mock.patch.object(setup, "get_prebuilt_hip", lambda *a, **k: self.t / "engine"), \
+                mock.patch.object(setup, "build_engine_hip", lambda *a, **k: self.t / "engine"), \
+                mock.patch.object(setup, "unsloth_default_env", lambda *a: {"STRATA_MMQ_KQ": "1"}), \
+                mock.patch.object(setup, "hipblaslt_table", lambda *a: Path("/t/gfx1100.txt")):
+            code, out, cfg = self.main(["--context", "8192", "--backend", "hip", "--vision", "no"], amd=xtx)
+        self.assertEqual(code, 0, out)
+        self.assertEqual({k: cfg["env"].get(k) for k in ("STRATA_MMQ_KQ", "STRATA_HIPBLASLT_TUNING")},
+                         {"STRATA_MMQ_KQ": "1", "STRATA_HIPBLASLT_TUNING": str(Path("/t/gfx1100.txt"))})
+
     def test_resumed_download_needs_room_for_the_rest_only(self):
         """#425: the disk check counts the finished shards and .part files already there (sizes scaled down: a
         2 MB "model" with 1.5 MB on the disk, 8 GB of other room needed, 8.001 GB free)."""
@@ -352,7 +382,7 @@ class Main(Base):
         """#967: images are allowed with UD-Q4_K_XL (tested end to end since MODEL-UPDATE)."""
         code, out, cfg = self.main(["--context", "8192", "--vision", "yes", "--low-ram", "on"], n_gpus=2)
         self.assertEqual(code, 0, out)
-        self.assertIn("(NVIDIA GeForce RTX 5070, 12 GB) only (--gpus 1,0 shares it across", out)
+        self.assertIn("(NVIDIA GeForce RTX 5070, 12 GB) only (--gpus 0,1 shares it across", out)
         self.assertNotIn("images are not available", out)
         self.assertIn("images: on", out)
         self.assertNotIn("are untested", out)                      # MODEL-UPDATE: run end to end (CUDA, HIP)
@@ -433,14 +463,14 @@ class Main(Base):
             self.assertIn("--resident-budget-gib", cfg["args"])
             code, out, cfg = self.main(["--context", "8192"], n_gpus=2, answers={"which GPUs?": "2"})
             self.assertEqual(code, 0, out)
-            self.assertEqual(cfg["gpu"], [1, 0])
+            self.assertEqual(cfg["gpu"], [0, 1])                                    # identical cards: the highest number is Main, last
             self.assertIn("--resident-budget-gib", cfg["args"])
 
     @budget_mode()
     def test_yes_alone_keeps_one_gpu(self):
         code, out, cfg = self.main(["--context", "8192"], n_gpus=2, ram=165.0)
         self.assertEqual(code, 0, out)
-        self.assertIn("Main: GPU 1", out)                                       # the roles are shown; the model keeps to one card
+        self.assertIn("Main: GPU 2", out)                                       # the roles are shown; the model keeps to one card
         self.assertNotIn("layer_split", cfg)
         self.assertIn("--resident-budget-gib", cfg["args"])
 
@@ -806,7 +836,7 @@ class Resident(Base):
         """Where the experts fit, two cards are the GGUF models' layer split (no budget question, no #498 note)."""
         code, out, cfg = self.main(["--context", "8192"], n_gpus=2, ram=127.8, answers={"Use these roles?": "y"})     # the recommended roles
         self.assertEqual(code, 0, out)
-        self.assertEqual(cfg["gpu"], [1, 0])
+        self.assertEqual(cfg["gpu"], [0, 1])
         self.assertEqual(cfg["layer_split"], "auto")
         self.assertNotIn("--resident-budget-gib", cfg["args"])
         self.assertNotIn("which GPUs?", out)
@@ -863,6 +893,21 @@ class BigFiles(Base):
             self.assertEqual(code, 1)
             self.assertIn(f"{m} needs engine 0.1.44 or newer; this one is 0.1.43", out)
             self.assertEqual(self.downloads, [])
+
+
+class DiskNeeds(unittest.TestCase):
+    def test_each_drive_needs_what_is_written_there(self):
+        import types
+        drives = {"/": 1, "/data": 2, "/big": 3}
+
+        def fake(self, **_k):
+            if str(self) not in drives:
+                raise FileNotFoundError(str(self))
+            return types.SimpleNamespace(st_dev=drives[str(self)], st_mode=0o040755)
+        with mock.patch.object(Path, "stat", fake), mock.patch.object(Path, "exists", lambda self, **_k: str(self) in drives):
+            got = setup.disk_needs([(Path("/big/models/q4"), 80.0), (Path("/big/models"), 1), (Path("/data/packs/q4"), 60), (Path("/data/mtp"), 5.2)])
+            self.assertEqual([(str(p), round(gb, 1)) for p, gb in got], [("/big/models/q4", 81.0), ("/data/packs/q4", 65.2)])
+            self.assertEqual(setup.disk_needs([(Path("/big/x"), 0), (Path("/data/y"), 3)]), [(Path("/data/y"), 3.0)])
 
 
 if __name__ == "__main__":

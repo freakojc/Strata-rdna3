@@ -66,9 +66,9 @@ def _parallel(value: str) -> int:
     try:
         p = int(value)
     except ValueError:
-        raise argparse.ArgumentTypeError(f"'{value}' is not a number of requests. Use 1 to 8, or leave it out to fit your card.") from None
-    if not 1 <= p <= 8:
-        raise argparse.ArgumentTypeError(f"{p} requests at once is outside what the engine can do. Use 1 to 8.")
+        raise argparse.ArgumentTypeError(f"'{value}' is not a number of requests. Use 1 to {S.MAX_PARALLEL}, or leave it out to fit your card.") from None
+    if not 1 <= p <= S.MAX_PARALLEL:
+        raise argparse.ArgumentTypeError(f"{p} requests at once is outside what the engine can do. Use 1 to {S.MAX_PARALLEL}.")
     return p
 
 
@@ -97,7 +97,7 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
                    help="let the model read pictures. Default: on when the model can read pictures and the engine has the picture reader. "
                         "'on' picks the reader by your graphics memory: the CPU reader under 24 GB, the GPU reader from 24 GB (any make); "
                         "gpu / cpu choose one; off turns pictures off")
-    g.add_argument("--parallel", type=_parallel, metavar="N", help="requests answered at the same time, 1 to 8 (default: fit to your graphics card)")
+    g.add_argument("--parallel", type=_parallel, metavar="N", help=f"requests answered at the same time, 1 to {S.MAX_PARALLEL} (default: fit to your graphics card)")
     g.add_argument("--mtp", type=_choice("a draft layer setting", S.MTP_MODES), metavar="on|off",
                    help="the draft layer that makes answers faster. off starts without it: about 1 GB less graphics memory and less RAM, "
                         "slower answers; use it when the engine stops at start on a small card or a PC with little RAM. Default: on")
@@ -199,6 +199,7 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
     from strata_cli.launch import store
     notices: list[str] = []
     s = store.load(a.preset) if a.preset else S.LaunchSettings()
+    saved = s.to_dict()
     if a.preset:
         s.name = s.name or a.preset
     if getattr(a, "dsv41_package", None):
@@ -278,7 +279,15 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
             s.extra = {**s.extra, "--pool-cores": text}
     if a.save_preset:
         s.name = a.save_preset
+    now = s.to_dict()
+    if a.preset and any(now[k] != saved[k] for k in TUNED_FOR):       # the preset's tuning was measured with other choices
+        s.tuned_preset = s.tuned_at = None
+    a.one_off = bool(a.preset) and not a.save_preset and any(now[k] != saved[k] for k in now if k not in ("name", "tuned_preset", "tuned_at"))
     return s, notices
+
+
+#: The choices a tuning result belongs to.
+TUNED_FOR = ("family", "model", "model_path", "gpus", "gpu_roles", "context", "kv", "vision", "parallel", "drafting", "mtp", "extra")
 
 
 def _placement_lines(placement: dict | None) -> None:
@@ -391,8 +400,8 @@ def gpu_notices(s: S.LaunchSettings, comp) -> list[S.Notice]:
                 omake = gpu_fit.VENDOR_NAME.get(str(other.get("vendor")), str(other.get("vendor")))
                 out.append(S.Notice("error", f"Card {idx} is an {omake} card ({other.get('name')}), and this build of Strata drives {make} cards only. "
                                     f"A model cannot be split across {make} and {omake} cards. {gpu_fit.SECOND_MODEL_SENTENCE}",
-                                    f"Name a {make} card (" + ", ".join(str(g.get("index")) for g in comp.usable_gpus) + f"), or install the {omake} "
-                                    "build of Strata to use that card."))
+                                    f"Name a {make} card (" + ", ".join(str(g.get("index")) for g in comp.usable_gpus) + ")" + ("." if omake == "NVIDIA" else
+                                                                                                            f", or install the {omake} build of Strata to use that card.")))
     if s.gpu_roles and vendor:
         from strata_control import gpu_roles
         have = {int(c.get("index", -1)): c for c in gpu_roles.rows(comp.gpus, vendor)}
@@ -780,7 +789,8 @@ def run_launch(a: argparse.Namespace) -> int:
         if interactive and have_choices:
             from strata_cli.launch import app
             return _tui(app.run_tui, s, catalog=catalog, feed=a.feed, auto_run=True, save=bool(a.save_preset), open_page=bool(a.open),
-                         move_data=move_data, retune=bool(getattr(a, "retune", False)), restart=bool(getattr(a, "restart", False)))
+                         move_data=move_data, retune=bool(getattr(a, "retune", False)), restart=bool(getattr(a, "restart", False)),
+                         one_off=bool(getattr(a, "one_off", False)))
         try:
             result = runner.run()
         except LaunchError as e:
@@ -874,6 +884,11 @@ def run_connect(a: argparse.Namespace) -> int:
                                                        if k != "files"},
                    "files": [{**f, "text": harness.mask(f["text"], key)} for f in out["files"]],
                    "vendor_tested": h.tested or None}
+        if a.write:
+            if not a.yes:
+                print(json.dumps({**payload, "ok": False, "error": {"code": 2, "message": "--write with --output json asks nothing: add --yes"}}))
+                return 2
+            payload["written"] = [harness.write_file(f) for f in out["files"]]
         if not a.check:
             print(json.dumps(payload))
             return 0

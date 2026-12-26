@@ -10,12 +10,12 @@ is already downloaded, installed or prepared is done again.
 
 What the first run does (each step is skipped when it is already done):
 
-  1. checks your PC: NVIDIA or AMD GPU and driver, RAM, CPU, free disk space
+  1. checks your PC: AMD GPU and driver, RAM, CPU, free disk space
   2. asks the questions
-  3. installs the Python packages it needs into .venv (numpy, jinja2, ..., and NVIDIA's CUDA libraries)
-  4. gets the Strata engine: a ready-made build for RTX 20/30/40/50 cards (no compiler needed); if none fits your PC,
-     it installs the missing build tools (asks first) and compiles the engine for your GPU.  AMD (--backend hip, chosen by
-     itself on a PC with no usable NVIDIA card): the ready-made HIP engine on Windows, compiled here on Linux
+  3. installs the Python packages it needs into .venv (numpy, jinja2, ..., and AMD's ROCm libraries)
+  4. compiles the Strata engine for your AMD card (Linux; it asks before it installs missing build tools).  Nothing ready-made
+     is fetched unless you name where it is (--prebuilt, --feed): on Windows build it first (tools\\hip\\build_windows.bat).
+     NVIDIA cards are not supported by this project: setup stops on a PC with no AMD card beside them
   5. downloads the model from Hugging Face (resumable), and the vision encoder if you want images
   6. prepares the model for Strata and fetches the MTP draft layer (~5 GB, from the original Qwen checkpoint)
   7. writes run-<model>.bat / run-<model>.sh and starts the model
@@ -53,6 +53,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import textwrap
 import threading
 import time
@@ -68,6 +69,7 @@ from strata_control import tls
 tls.install()      # #3722: HTTPS checks the server against the operating system's certificates (what Chrome and curl.exe do)
 from strata_control import atomic
 from strata_control import draft_layer
+from strata_control import release_source
 from strata_control.discovery import in_trash
 from strata_control import user_args
 
@@ -218,23 +220,18 @@ def ms_meta(repo: str, path: str):
 
 HF = hf("ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF")
 LLAMA_CPP_COMMIT = "3cf03257f219afbe7334045ff7c6a06ac68c627d"
+LLAMA_CPP_TREE = "87b1443f593e9b9159a61fa933e0fd4a2bc29e95f5ad6da422789d1c7cc515ae"   # verify_source
 LLAMA_CPP_ZIP = f"https://github.com/ggml-org/llama.cpp/archive/{LLAMA_CPP_COMMIT}.zip"
 # [rdna3 fork] rocWMMA headers (tag rocm-7.1.1) for the gfx1100 matrix-core paths (STRATA_ROCWMMA_INCLUDE_DIR):
 # header-only, the commit the README numbers were built with
 ROCWMMA_COMMIT = "1ab208f49945c38626b79e3f0c284d65ac44a781"
+ROCWMMA_TREE = "2428d441de02f7c7c16b1e8adf57f83b905e55efa9cc9a57c5354c470aafd16d"   # verify_source
 ROCWMMA_ZIP = f"https://github.com/ROCm/rocWMMA/archive/{ROCWMMA_COMMIT}.zip"
 
-# The ready-made engine: <PREBUILT_URL><asset>, a zip with strata(.exe), strata-vision(.exe) and BUILD.json, built
-# by tools/make_release.py.  Set this to the GitHub release download folder when publishing, e.g.
-# "https://github.com/<you>/Strata/releases/latest/download/" (or pass --prebuilt / set STRATA_PREBUILT_URL).
-# With the default, the release of this checkout's own version (PREBUILT_TAG_URL, CMakeLists.txt's version) is
-# tried first and the latest release is the fallback (#214): an older checkout keeps the engine it shipped with.
-PREBUILT_URL = "https://github.com/Niko1221/Strata/releases/latest/download/"
-# The repository the release assets and their SHA-256 come from; `engine_digest` reads the API here even
-# when --prebuilt points the download somewhere else, because the hash is only worth having if it comes
-# from somewhere the download does not.
-REPO = "Niko1221/Strata"
-PREBUILT_TAG_URL = "https://github.com/Niko1221/Strata/releases/download/v{version}/"
+# [rdna3 fork] A ready-made engine: <address><asset>, a zip with strata(.exe), strata-vision(.exe) and BUILD.json.  This project
+# publishes none, and the original project's builds have none of its work, so there is no default address: an engine is fetched
+# only from one the person names (--prebuilt, STRATA_PREBUILT_URL, or a signed feed in STRATA_UPDATE_FEED).
+PREBUILT_URL = None
 PREBUILT_ASSET = "strata-windows-x64.zip" if WIN else "strata-linux-x64.zip"
 # the CUDA libraries the ready-made engine loads (the same CUDA 13.0 it is built with), from NVIDIA's pip packages
 CUDA_WHEELS = ["nvidia-cublas==13.0.2.14", "nvidia-cuda-runtime==13.0.96"]
@@ -869,10 +866,27 @@ def ask(question, choices, default, yes):
         say(f"  please answer one of: {', '.join(choices)}")
 
 
+class _HeadStaysHead(urllib.request.HTTPRedirectHandler):
+    """Python up to 3.12 asks for a redirected HEAD with a GET: the server then starts to send the whole model file."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and req.get_method() == "HEAD":
+            new.method = "HEAD"
+        return new
+
+
+_opener_set = False
+
+
 def _urlopen(req, timeout=None):
     """Every network request of this file goes through here: starting and serving never reach the network
     (strata_control/acquisition.py), only an explicit setup, update or install does."""
     acquisition.require("a download")
+    global _opener_set
+    if not _opener_set:
+        urllib.request.install_opener(urllib.request.build_opener(_HeadStaysHead))
+        _opener_set = True
     try:
         return urllib.request.urlopen(req, timeout=timeout)
     except urllib.error.URLError as e:
@@ -2119,6 +2133,23 @@ def find_tool(name):
     return None
 
 
+def disk_needs(parts) -> list:
+    """[(folder, GB)] of what a step writes -> the same with the folders of one drive added up under the first of them: a pack folder on
+    the system drive needs its room there, also when the model files go to another drive."""
+    out: dict = {}
+    for folder, gb in parts:
+        probe = Path(folder)
+        while not probe.exists() and probe != probe.parent:
+            probe = probe.parent
+        try:
+            drive = probe.stat().st_dev
+        except OSError:
+            drive = str(probe)
+        first, sofar = out.get(drive, (Path(folder), 0.0))
+        out[drive] = (first, sofar + gb)
+    return [v for v in out.values() if v[1] > 0]
+
+
 def free_gb(path):
     path.mkdir(parents=True, exist_ok=True)
     return shutil.disk_usage(path).free / 1e9
@@ -3212,6 +3243,28 @@ def check_shards(shards):
                  f"delete {s.name} and its .done mark and run setup again")
 
 
+def verify_source(z: Path, want: str, what: str) -> None:
+    """A source archive holds exactly the files of its pinned commit: one SHA-256 over every file's path and content, as this file pins it.
+    Not the zip's own hash: GitHub makes these archives on request and may pack the same files differently.  A mismatch ends setup (the
+    files are compiled into the engine); a damaged zip raises BadZipFile as before."""
+    with zipfile.ZipFile(z) as f:
+        total = hashlib.sha256()
+        for name in sorted(m for m in f.namelist() if not m.endswith("/")):
+            h = hashlib.sha256()
+            with f.open(name) as member:
+                while block := member.read(1 << 20):
+                    h.update(block)
+            total.update(f"{name.partition('/')[2]}\0{h.hexdigest()}\n".encode())
+    if total.hexdigest() == want:
+        return
+    if os.environ.get("STRATA_SKIP_SHA256") == "1":
+        warn(f"STRATA_SKIP_SHA256=1: the {what} is not the pinned one, and it is used anyway")
+        return
+    drop_archive(z)
+    fail(f"the {what} that was downloaded is not the one this version of Strata is built with, so it was deleted and nothing was "
+         f"compiled. Run setup again; if it repeats, something between this PC and GitHub changes the files.")
+
+
 def get_llama_cpp():
     """llama.cpp at the pinned commit (ggml for the build, gguf-py for the tools, mtmd for images), as a zip: no git."""
     llama = home() / "third_party" / "llama.cpp"
@@ -3222,6 +3275,7 @@ def get_llama_cpp():
     tmp = home() / "third_party" / "_unpack"
     shutil.rmtree(tmp, ignore_errors=True)
     try:
+        verify_source(z, LLAMA_CPP_TREE, "llama.cpp source")
         with zipfile.ZipFile(z) as f:
             # llama.cpp's own web UI (tools/ui) is not used, and its deep paths passed Windows' 260-character limit in a
             # folder like Downloads\Strata-main\Strata-main (#206)
@@ -3260,6 +3314,7 @@ def get_rocwmma() -> Path:
         return rw
     z = ROOT / "third_party" / f"rocwmma-{ROCWMMA_COMMIT[:7]}.zip"
     download(ROCWMMA_ZIP, z, "rocWMMA headers")
+    verify_source(z, ROCWMMA_TREE, "rocWMMA source")
     tmp = ROOT / "third_party" / "_unpack_rocwmma"
     shutil.rmtree(tmp, ignore_errors=True)
     with zipfile.ZipFile(z) as f:
@@ -3563,7 +3618,7 @@ def is_rdna2(g) -> bool:
     return isinstance(g, dict) and any(gfx_arch_is(g.get("arch"), a) for a in RDNA2_ARCHS)
 
 
-RDNA2_PACKAGE_NOTE = ("RX 6000 series (RDNA2, {arch}): Strata has a ready-made engine package for these cards, built, not tested on a real "
+RDNA2_PACKAGE_NOTE = ("RX 6000 series (RDNA2, {arch}): the engine for these cards is built, not tested on a real "
                       "RX 6000 card. It runs plain kernels (this chip has no matrix cores, so the RX 7000 / RX 9000 prompt paths stay off) "
                       "and plain hipBLAS (no hipBLASLt tuning table for it). If something goes wrong, open an issue with the end of "
                       "strata-<model>.log: docs/AMD_HIP.md, \"RDNA2\".")
@@ -3842,7 +3897,7 @@ def strix_halo_notes(gpu, ram) -> list[str]:
     notes = [f"  Strix Halo (gfx1151, Ryzen AI Max): the CPU and the GPU share one memory pool ({ram:.0f} GB seen by the "
              f"OS + a {gpu.get('dedicated_gb', 0.0):.1f} GB BIOS carve-out), so the model's experts live in that pool "
              "and the expert cache is sized from the memory the OS can give back, not from the carve-out."]
-    notes.append("  " + ("The engine is compiled here for gfx1151" if not WIN else "Windows uses the ready-made AMD engine, "
+    notes.append("  " + ("The engine is compiled here for gfx1151" if not WIN else "Windows uses the engine you built (--prebuilt), "
                                                                                      "which must be built for gfx1151")
                  + " (experimental, measured on one machine): see docs/STRIX_HALO.md.")
     if not WIN and gpu.get("shared_gb", 0) < 0.75 * ram - 1:
@@ -3939,6 +3994,10 @@ def amd_gpus(sysfs="/sys"):
             g["pci_id"] = int((dev / "device").read_text().strip(), 16)
         except (OSError, ValueError):
             pass
+        try:
+            g["bus"] = dev.resolve(strict=True).name   # the PCI address: which of two cards of one name
+        except OSError:
+            pass
         found.append(amd_apply_uma(g, gtt))            # Strix Halo: unified memory (carve-out + shared)
     return found
 
@@ -3967,6 +4026,27 @@ def amd_gpus_win() -> list[dict]:
             amd_apply_uma(g)
             g["vram_gb"] = max(g["vram_gb"], reported)
     return hip
+
+
+def amd_choose_together(a, usable) -> list:
+    """Two or more AMD cards can share the model (Linux): asked, as with NVIDIA cards (choose_gpus) and as `strata launch` recommends.
+    [] keeps the one card; --yes and --check keep it too and say how to use all of them."""
+    from strata_control import gpu_roles
+    if WIN or len(usable) < 2:
+        return []
+    cards = [{**g, "usable": True, "vendor": "amd"} for g in usable]
+    roles = gpu_roles.recommend(cards, "amd")["roles"]
+    on = gpu_roles.order(roles, cards)[::-1]           # Main first, as --gpus takes them
+    if len(on) < 2:
+        return []
+    names = " + ".join(f"GPU {i} ({next(g['name'] for g in usable if g['index'] == i)})" for i in on)
+    text = ",".join(str(i) for i in on)
+    if a.yes or a.check:
+        say(f"  One card is used. {names} can hold the model together: --gpus {text}")
+        return []
+    if ask(f"Use {names} together? (the model's layers are split across them)", ["y", "n"], "y", False) != "y":
+        return []
+    return amd_parse_gpus(text, usable)
 
 
 def amd_parse_gpus(text, amd) -> list:
@@ -4293,7 +4373,9 @@ def engine_from_feed(eng: Path, updating: bool = False) -> Path | None:
     """#3469 #3437: the 0.2 releases no longer carry the flat engine zips (strata-windows-x64*.zip); they publish one package
     per card in the signed update feed.  `strata update --no-control` fetches, verifies and test-starts the package for this PC
     (into a folder of its own under the install), and its files then become the installed engine in `eng`, the same way a
-    zip's do.  None when it cannot be had (no internet, nothing for this card): the caller goes on as before."""
+    zip's do.  None when no feed is named (STRATA_UPDATE_FEED) or it cannot be had (no internet, nothing for this card)."""
+    if not release_source.feed_named():                # [rdna3 fork] only a feed of this project or one the person named
+        return None
     acquisition.require("the ready-made engine")
     from strata_control import engine_component as ec
     store = home() / "engine-feed"
@@ -4324,9 +4406,7 @@ def engine_from_feed(eng: Path, updating: bool = False) -> Path | None:
         meta = json.loads((tmp / "BUILD.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         meta = {}
-    if meta.get("source") != "prebuilt":                # the setup's own books: a ready-made engine, not one compiled here
-        meta["source"] = "prebuilt"
-        (tmp / "BUILD.json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
+    note_origin(tmp, os.environ.get("STRATA_UPDATE_FEED") or release_source.feed())
     (eng / "BUILD.json").replace(eng / "BUILD.json.prev") if (eng / "BUILD.json").exists() else None
     install_unpacked(tmp, eng)
     shutil.rmtree(tmp, ignore_errors=True)
@@ -4340,40 +4420,49 @@ def engine_from_feed(eng: Path, updating: bool = False) -> Path | None:
     return eng
 
 
+def hip_engine_installed(eng: Path, archs) -> bool:
+    """Windows: is a ready-made AMD engine this setup can use installed in `eng`, with code for one of these cards?"""
+    try:
+        meta = json.loads((eng / "BUILD.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    ver = tuple(int(x) for x in str(meta.get("version", "0")).split(".")[:4] if x.isdigit())
+    return (eng / EXE).exists() and meta.get("backend") == "hip" and meta.get("source") == "prebuilt" and \
+        ver >= WIN_HIP_MIN_ENGINE and any(x in arch_names(meta.get("archs")) for x in archs)
+
+
+def note_origin(folder: Path, address) -> None:
+    """The setup's own books in the unpacked engine's BUILD.json: a ready-made engine, and the address it came from."""
+    path = folder / "BUILD.json"
+    try:
+        meta = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        meta = {}
+    path.write_text(json.dumps({**meta, "source": "prebuilt", "from": str(address)}, indent=1), encoding="utf-8")
+
+
 def get_prebuilt_hip(url_base, gpu, updating=False) -> Path | None:
     """The ready-made Windows HIP engine (WIN_HIP_ASSET) in engine/, kept between runs; None when it cannot be had
     (not published for this version, no internet) or has no code for the card."""
     acquisition.require("the ready-made AMD engine")
     eng = ROOT / "engine"
-    info = eng / "BUILD.json"
-    if info.exists() and (eng / EXE).exists():
-        try:
-            meta = json.loads(info.read_text(encoding="utf-8"))
-        except ValueError:
-            meta = {}
-        ver = tuple(int(x) for x in str(meta.get("version", "0")).split(".")[:4] if x.isdigit())
-        if meta.get("backend") == "hip" and meta.get("source") == "prebuilt" and ver >= WIN_HIP_MIN_ENGINE and \
-                gpu["arch"] in arch_names(meta.get("archs")) and not updating:
-            ok("ready-made AMD engine already installed")
-            return eng
+    if not updating and hip_engine_installed(eng, [gpu["arch"]]):
+        ok("ready-made AMD engine already installed")
+        engine_origin_note(eng)
+        return eng
     if not url_base:
-        return None
+        return engine_from_feed(eng, updating)
     eng.mkdir(exist_ok=True)
     z = eng / WIN_HIP_ASSET
-    bases = prebuilt_bases(url_base)
-    for i, base in enumerate(bases):
-        if not base.startswith(("http://", "https://")):
-            break
+    base = prebuilt_base(url_base)
+    if base.startswith(("http://", "https://")):
         try:
             req = urllib.request.Request(base + WIN_HIP_ASSET, method="HEAD", headers={"User-Agent": "strata-setup"})
             _urlopen(req, timeout=60).close()
-            break
         except OSError as e:
-            if i + 1 < len(bases):
-                say(f"  No ready-made AMD engine for v{source_version()} ({e}): the latest release instead")
-                continue
             warn(f"no ready-made AMD engine at {base} ({e})")
             return engine_from_feed(eng, updating)
+    say_whose_engine(base)
     say("  Downloading the ready-made Strata engine for AMD GPUs (with the ROCm libraries it uses) ...")
     download(base + WIN_HIP_ASSET, z, "Strata AMD engine")
     try:
@@ -4400,8 +4489,7 @@ def get_prebuilt_hip(url_base, gpu, updating=False) -> Path | None:
                "for runs from a self-build of the engine: see docs/AMD_HIP.md (--build)")   # #881
         if is_strix_halo(gpu):                         # never a zip without gfx1151 code: say so, and what to do
             why = (f"it is built for {', '.join(arch_names(meta.get('archs'))) or 'other GPUs'} and has no gfx1151 code: your "
-                   f"{gpu['name']} (Strix Halo) needs a ready-made engine from Strata 0.1.40 or newer, whose zip is "
-                   "built for gfx1151 too.  Until then: the Linux guide docs/STRIX_HALO.md, or compile the engine "
+                   f"{gpu['name']} (Strix Halo) needs one built for gfx1151 too: the Linux guide docs/STRIX_HALO.md, or compile the engine "
                    "here with tools\\hip\\build_windows.bat (its default list has gfx1151) and start setup with "
                    "--prebuilt <its dist folder>")
     if why:
@@ -4409,6 +4497,7 @@ def get_prebuilt_hip(url_base, gpu, updating=False) -> Path | None:
         shutil.rmtree(tmp, ignore_errors=True)
         drop_archive(z)
         return None
+    note_origin(tmp, base)
     install_unpacked(tmp, eng)
     shutil.rmtree(tmp, ignore_errors=True)
     drop_archive(z)
@@ -4884,14 +4973,12 @@ class UnverifiedEngine(Exception):
 def release_of(base: str) -> tuple[str, str | None] | None:
     """("github", tag) for a GitHub release URL, or None when the URL is not one.
 
-    `base` is one of the bases from `prebuilt_bases`: a `releases/download/v0.1.40/` URL (which names its
+    `base` is the address from `prebuilt_base`: a `releases/download/v0.1.40/` URL (which names its
     tag), the `releases/latest/download/` URL, or something else entirely - a local folder, a plain mirror.
     That last case matters: it has no published digest, so treating it as "latest" would check the file
     against a release the user did not ask for, over the network, which is wrong twice over.
 
-    The repository comes out of the URL when it names one, so a fork's own releases are checked against
-    the fork rather than against Niko1221/Strata (which never has the fork's tags, so the check would
-    always fail).
+    The repository comes out of the URL, so the releases of whoever's address was named are the ones checked.
     """
     m = re.search(r"https?://(?:www\.)?github\.com/([^/]+)/([^/]+)/releases/(?:download/v([^/]+)|latest)/",
                   base)
@@ -4923,7 +5010,7 @@ def engine_digest(asset: str, base: str) -> tuple[int, str] | None:
 
     GitHub populates `digest` for every asset, including ones uploaded before the field existed
     (measured on v0.1.34 through v0.1.40.1).  None means no answer - no network, a rate limit, or a
-    release that does not publish one - and the caller warns and installs anyway (never refuses).
+    release that does not publish one - and the caller refuses what came over a network.
     """
     where = release_of(base)
     if where is None:                  # a local folder or a plain mirror: nothing published to check against
@@ -4941,6 +5028,10 @@ def engine_digest(asset: str, base: str) -> tuple[int, str] | None:
         if a.get("name") == asset and a.get("digest") and str(a.get("digest")).startswith("sha256:"):
             return int(a.get("size") or 0), str(a["digest"]).split(":", 1)[1]
     return None
+
+
+class NoPublishedHash(UnverifiedEngine):
+    """Nothing says the download is wrong; there is only nothing to check it against."""
 
 
 def drop_download(z: Path) -> None:
@@ -4962,13 +5053,13 @@ def verify_engine_archive(z: Path, asset: str, base: str) -> None:
     Where the hash comes from, and where it cannot:
 
     - a GitHub release URL: the tag is read out of the URL, so the exact release the bytes claim to come
-      from is the one checked rather than "latest" (setup tries the checkout's own release first, #214),
+      from is the one checked rather than "latest",
       and the repository comes out of the URL too, so a fork's releases are checked against the fork;
     - a local folder (`--prebuilt D:/mirror`): nothing published to check against.  This warns and goes
       ahead - it is the user's own file, the same trust decision as `--gguf-dir`, and there is nothing an
       API could say about it;
-    - any other remote mirror: nothing published to check against either, but a network is in the middle,
-      so it warns and installs anyway (no digest is never a reason to refuse).
+    - anything that comes over a network without a digest (GitHub cannot be asked: offline, rate limited; another
+      mirror): refused.  STRATA_SKIP_SHA256=1 installs it all the same, and only the user sets that.
 
     What a digest from the API does NOT cover, stated plainly: it proves the bytes are the ones GitHub
     published for that asset, so it catches a corrupted transfer, a mirror or proxy that substituted the
@@ -4990,9 +5081,13 @@ def verify_engine_archive(z: Path, asset: str, base: str) -> None:
         return
     want = engine_digest(asset, base)          # one API call: this is a rate-limited API
     if not want:
-        # no published digest (offline, rate limit, a mirror or folder): install anyway, never refuse
-        warn(f"could not get a SHA-256 for {asset} from GitHub (offline, rate limited, or not a release "
-             f"URL), so it was NOT verified. Installing it as it is.")
+        if not is_local(base):
+            drop_download(z)
+            raise NoPublishedHash(f"could not get a SHA-256 for {asset} from GitHub (offline, rate limited, or not a "
+                                  f"release URL), so it cannot be verified")
+        # a folder the user named: their own file
+        warn(f"{asset} comes from your own folder, there is no published SHA-256 for it, so it was NOT verified. "
+             f"Installing it as it is.")
         return
     size, sha = want
     have = z.stat().st_size if z.exists() else -1
@@ -5021,22 +5116,22 @@ def engine_refused(asset: str, e: Exception, updating: bool) -> None:
     starting over a hash is worse than keeping what is there - which is the whole reason that call site
     catches what the download can throw.
     """
+    if not updating and isinstance(e, NoPublishedHash):
+        fail(f"the downloaded Strata engine was not installed: {e}",
+             "run setup again when GitHub answers (a rate limit ends within the hour). If you trust where the file "
+             "comes from, set STRATA_SKIP_SHA256=1 and run setup again: it is then installed unchecked")
     if not updating:
         fail(f"the downloaded Strata engine does not match GitHub's checksum: {e}",
              "the bad download has been deleted (corrupt or tampered), so the next run fetches the "
              "published file again. Set STRATA_SKIP_SHA256=1 only if you insist on installing it anyway")
         return
     warn(f"keeping the engine that is installed: {e}")
-    say("       Nothing was replaced. The bad download was deleted; run setup again to fetch it afresh.")
+    say("       Nothing was replaced. The download was deleted; run setup again to fetch it afresh.")
 
 
-def prebuilt_bases(url_base) -> list[str]:
-    """Where to look for the ready-made engine, in order (each ending in a slash).  The default: the release of this
-    checkout's version first, then the latest (#214); an explicit --prebuilt / STRATA_PREBUILT_URL: only that."""
-    base = url_base if url_base.endswith(("/", "\\")) else url_base + "/"
-    if base != PREBUILT_URL:
-        return [base]
-    return [PREBUILT_TAG_URL.format(version=source_version()), base]
+def prebuilt_base(url_base) -> str:
+    """The address or folder the person named (--prebuilt / STRATA_PREBUILT_URL), ending in a slash.  There is no other place."""
+    return url_base if url_base.endswith(("/", "\\")) else url_base + "/"
 
 
 PREVIOUS_ENGINE = ".previous"
@@ -5134,40 +5229,41 @@ def get_prebuilt(url_base, gpu, vision, updating=False, toolkit=13) -> Path | No
                 if have and int(x) not in have and not (meta.get("ptx") and int(x) > max(have))]
         if miss:                                       # a card it has no code for (#128): compiled here instead
             warn(f"the installed engine is built for {', '.join(str(a) for a in have)}; your GPU is "
-                 f"{', '.join(str(x) for x in miss)}: compiling instead")
+                 f"{', '.join(str(x) for x in miss)}{else_compiling()}")
             return None
         if ver >= MIN_ENGINE:
             ok("ready-made engine already installed")
+            engine_origin_note(eng)
             return eng
+        if not (url_base or release_source.feed_named()):   # nothing to replace it with: it stays, with its BUILD.json
+            return None
         say(f"  Updating the ready-made engine ({meta.get('version')} -> {'.'.join(map(str, MIN_ENGINE))} or newer) ...")
         info.replace(eng / "BUILD.json.prev")   # kept for the .previous copy
     if not url_base:
-        return None
+        return engine_from_feed(eng, updating) if int(toolkit) != 12 else None
     eng.mkdir(exist_ok=True)
     z = eng / asset
-    bases = prebuilt_bases(url_base)
-    for i, base in enumerate(bases):
-        if not base.startswith(("http://", "https://")):
-            break
-        try:                                           # not published (yet), or no internet: compile instead
+    base = prebuilt_base(url_base)
+    if base.startswith(("http://", "https://")):
+        try:                                           # not there, or no internet
             req = urllib.request.Request(base + asset, method="HEAD", headers={"User-Agent": "strata-setup"})
             _urlopen(req, timeout=60).close()
-            break
         except OSError as e:
-            if i + 1 < len(bases):                     # #214: this checkout's release is not published (yet)
-                say(f"  No ready-made engine for v{source_version()} ({e}): the latest release instead")
-                continue
             if int(toolkit) != 12:                     # 0.2 releases: the signed feed has it (#3469)
                 got = engine_from_feed(eng, updating)
                 if got is not None:
                     return got
-            warn(f"no ready-made engine at {base} ({e})" + ("" if updating else ": compiling instead"))
+            warn(f"no ready-made engine at {base} ({e})" + ("" if updating else else_compiling()))
             return None
+    say_whose_engine(base)
     say("  Downloading the ready-made Strata engine" + (" (CUDA 12, experimental)" if int(toolkit) == 12 else "") + " ...")
     download(base + asset, z, "Strata engine")
     try:
         verify_engine_archive(z, asset, base)
     except UnverifiedEngine as e:
+        aside = eng / "BUILD.json.prev"                # the installed engine stays: with its BUILD.json, or the next run does not know it
+        if aside.exists() and not info.exists() and (eng / EXE).exists():
+            aside.replace(info)
         engine_refused(asset, e, updating)
         return None
     tmp = eng / "_unpack"
@@ -5186,7 +5282,7 @@ def get_prebuilt(url_base, gpu, vision, updating=False, toolkit=13) -> Path | No
                  f"in a few minutes to update it")
         else:
             warn(f"the ready-made engine at {base} is version {meta.get('version')}; this setup needs "
-                 f"{need}: compiling instead")
+                 f"{need}{else_compiling()}")
         shutil.rmtree(tmp, ignore_errors=True)
         drop_archive(z)
         return None
@@ -5195,10 +5291,11 @@ def get_prebuilt(url_base, gpu, vision, updating=False, toolkit=13) -> Path | No
             if int(x) not in archs and not (meta.get("ptx") and int(x) > max(archs))]
     if miss:
         warn(f"the ready-made engine is built for {', '.join(str(a) for a in archs)}; your GPU is "
-             f"{', '.join(str(x) for x in miss)}" + ("" if updating else ": compiling instead"))
+             f"{', '.join(str(x) for x in miss)}" + ("" if updating else else_compiling()))
         shutil.rmtree(tmp, ignore_errors=True)
         drop_archive(z)
         return None
+    note_origin(tmp, base)
     install_unpacked(tmp, eng)
     shutil.rmtree(tmp, ignore_errors=True)
     drop_archive(z)
@@ -5250,6 +5347,11 @@ def engine_update_note() -> None:
             meta = json.loads(info.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
+        if engine_origin_note(eng):                    # an update does not replace it either: said once, not "run UPDATE"
+            continue
+        if meta.get("source") == "local" and meta.get("backend") != "hip" and not nvidia_open():
+            say("  " + NVIDIA_KEPT)
+            continue
         ver = tuple(int(x) for x in str(meta.get("version", "0")).split(".")[:4] if x.isdigit())
         need = WIN_HIP_MIN_ENGINE if (meta.get("backend") == "hip" and WIN) else MIN_ENGINE
         if meta.get("source") == "local":
@@ -5261,7 +5363,82 @@ def engine_update_note() -> None:
         if old:
             warn(f"the installed engine ({meta.get('version') or 'unknown version'}) is older than this Strata expects: "
                  "starting it as it is. Starting never updates anything; run "
-                 + ("UPDATE.bat" if WIN else "./update.sh") + " (or `strata install --update`) to update it")
+                 + ("UPDATE.bat" if WIN else "./update.sh") + (" --prebuilt <address or folder of a newer one>" if meta.get("source") == "prebuilt" else " (or `strata install --update`)")
+                 + " to update it")
+
+
+NVIDIA_KEPT = ("the installed NVIDIA engine is kept and starts as it is, but it is not updated: this project is for AMD cards and does not "
+               "compile an engine for NVIDIA ones")
+
+
+def nvidia_open() -> bool:
+    """[rdna3 fork] This project does not support NVIDIA cards: setup compiles no engine for them.  The code that does is kept (the sources
+    are shared with the AMD build, and merges from the original project need it) and its tests run it with STRATA_TEST_NVIDIA=1."""
+    return os.environ.get("STRATA_TEST_NVIDIA") == "1"
+
+
+def else_compiling() -> str:
+    return ": compiling instead" if nvidia_open() else ""
+
+
+def engine_named(a) -> bool:
+    """Did the person name an engine of their own (--prebuilt, STRATA_PREBUILT_URL, a feed), or, in the app, install one for this PC?"""
+    if a.prebuilt or release_source.feed_named():
+        return True
+    if not CONTROL:
+        return False
+    from strata_control import engine_component as EC
+    try:
+        EC.resolve(full=False)
+        return True
+    except (EC.EngineMissing, EC.ComponentProblem):
+        return False
+
+
+def stop_without_engine(a) -> None:
+    """[rdna3 fork] Before any question, tool, compile or download: stop on a PC this project has no engine for.
+    Only NVIDIA cards: not supported.  An AMD card on Windows: nothing ready-made yet, and setup compiles for AMD on Linux only."""
+    amd_ok = [g for g in amd_gpus() if amd_problem(g) is None]
+    if a.backend == "cuda" or (a.backend is None and not amd_ok and gpus()):
+        if not nvidia_open() and not engine_named(a):
+            fail(release_source.NO_NVIDIA)
+    elif WIN and amd_ok and not engine_named(a) and not hip_engine_installed(ROOT / "engine", [g["arch"] for g in amd_ok]):
+        fail(release_source.NO_WINDOWS_ENGINE)
+
+
+def engine_origin_note(eng: Path) -> bool:
+    """[rdna3 fork] The installed engine is the original project's build: say so, and how to replace it.  It is never deleted."""
+    try:
+        meta = json.loads((eng / "BUILD.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not release_source.from_upstream(meta):
+        return False
+    project = release_source.SOURCE["project"]
+    if meta.get("backend") != "hip":
+        how = "It is kept as it is; this project has no engine for NVIDIA cards"
+    elif WIN:
+        how = ("To replace it, build this project's engine with tools\\hip\\build_windows.bat and run START-HERE.bat --setup --prebuilt "
+               "<its dist folder>")
+    else:
+        how = "To replace it with this project's, compiled on this PC: ./setup.sh --setup --backend hip"
+    warn(f"the installed engine is the original project's build ({release_source.UPSTREAM}), without the speed work of {project}. {how}")
+    return True
+
+
+def say_whose_engine(base) -> None:
+    """[rdna3 fork] Before a ready-made engine is fetched from the original project (an address the person named): say whose build it is."""
+    if release_source.from_upstream({"source": "prebuilt", "from": base}):
+        warn(f"this ready-made engine is the original project's build ({release_source.UPSTREAM}): it does not have the changes of "
+             f"{release_source.SOURCE['project']}")
+
+
+def no_engine_source(url_base) -> bool:
+    """[rdna3 fork] An update of a ready-made engine takes it only from an address or feed the person named."""
+    if url_base or release_source.feed_named():
+        return False
+    say("  The installed ready-made engine is kept: no address to take a newer one from was named (--prebuilt <address or folder>).")
+    return True
 
 
 def update_installed_engine(url_base, toolkit=None) -> None:
@@ -5280,9 +5457,13 @@ def update_installed_engine(url_base, toolkit=None) -> None:
         return
     meta_text = info.read_text(encoding="utf-8")
     meta = json.loads(meta_text)
+    engine_origin_note(eng)
+    if meta.get("source") == "local" and meta.get("backend") != "hip" and not nvidia_open():
+        say("  " + NVIDIA_KEPT)
+        return
     if meta.get("backend") == "hip" and WIN:           # AMD on Windows: the ready-made HIP engine, when older
         ver = tuple(int(x) for x in str(meta.get("version", "0")).split(".")[:4] if x.isdigit())
-        if meta.get("source") == "prebuilt" and ver < WIN_HIP_MIN_ENGINE:
+        if meta.get("source") == "prebuilt" and ver < WIN_HIP_MIN_ENGINE and not no_engine_source(url_base):
             try:
                 g = next((x for x in amd_gpus() if amd_problem(x) is None), None)
                 if g is None:
@@ -5316,7 +5497,7 @@ def update_installed_engine(url_base, toolkit=None) -> None:
         if meta.get("src") == source_hash(ENGINE_SOURCES) and not stale_binary(eng / EXE) and \
                 (vision == "none" or meta.get("vision_src") == source_hash(VISION_SOURCES)):
             return
-    elif ver >= MIN_ENGINE:
+    elif ver >= MIN_ENGINE or no_engine_source(url_base):
         return
     try:                                               # a running engine cannot be replaced (Windows keeps it locked)
         for x in (EXE, VEXE):
@@ -5468,10 +5649,12 @@ def install_build_tools(gpu, yes):
             if repo is None:
                 fail("the CUDA Toolkit can be installed automatically on Ubuntu 22.04 / 24.04 and Debian 12 / 13 only",
                      "install it from https://developer.nvidia.com/cuda-downloads and run it again")
-            deb = Path("/tmp/cuda-keyring.deb")
-            download(f"https://developer.download.nvidia.com/compute/cuda/repos/{repo}/x86_64/cuda-keyring_1.1-1_all.deb",
-                     deb, "CUDA repository key")
-            run(["sudo", "dpkg", "-i", str(deb)])
+            # installed as root: a new folder of this account's own, not a name in /tmp anyone can put a file (and its .done mark) at first
+            with tempfile.TemporaryDirectory(prefix="strata-cuda-key-") as private:
+                deb = Path(private) / "cuda-keyring.deb"
+                download(f"https://developer.download.nvidia.com/compute/cuda/repos/{repo}/x86_64/cuda-keyring_1.1-1_all.deb",
+                         deb, "CUDA repository key")
+                run(["sudo", "dpkg", "-i", str(deb)])
             run(["sudo", "apt-get", "update"])
             if repo.startswith("ubuntu"):                  # as before: 13.0, and a failed install stops setup here
                 run(["sudo", "apt-get", "install", "-y", "cuda-toolkit-13-0"])
@@ -5604,6 +5787,8 @@ def build_engine(gpu, vision, yes, llama, toolkit=None) -> Path:
     engine whose source files changed since (a `git pull`) is compiled again: only the changed files, a few minutes.
     toolkit 12 (default: 12 for a card older than CUDA 13 supports): the experimental CUDA 12 engine, in
     engine-cuda12/ with its own build folders."""
+    if not nvidia_open():                              # every way here ends at this door (a card added at a start too)
+        fail(release_source.NO_NVIDIA)
     acquisition.require("an engine build")
     if toolkit is None:
         toolkit = 12 if min(int(x) for x in gpu.get("archs", [gpu["arch"]])) < CUDA13_MIN_ARCH else 13
@@ -6071,6 +6256,24 @@ def same_folder(a: Path, b: Path) -> bool:
         return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
 
 
+def other_configs_text(settings: dict) -> str:
+    """Every value of the other Strata folders' run configs, one a line, for a look whether one names a file."""
+    def values(v):
+        if isinstance(v, (dict, list)):
+            for x in v.values() if isinstance(v, dict) else v:
+                yield from values(x)
+        elif isinstance(v, str):
+            yield os.path.normcase(v)
+    lines = []
+    for folder in other_installs(settings):
+        for c in model_config_files(folder):
+            try:
+                lines += values(json.loads(c.read_text(encoding="utf-8-sig")))
+            except (OSError, ValueError):
+                pass
+    return "\n".join(lines)
+
+
 def data_folder(requested: str | None, move: bool = False, yes: bool = True, set_default: bool = False) -> tuple:
     """(the data folder, folders that still hold model files and are used where they are).
 
@@ -6079,7 +6282,8 @@ def data_folder(requested: str | None, move: bool = False, yes: bool = True, set
     or when nobody can answer), or move them in (`move`, --move-data, or the answer "move").  Only a move, or
     --set-default-data-dir, or a PC with no model files anywhere, changes the remembered data folder.  Without
     --data-dir the model files of this folder and of earlier Strata folders on the same drive are gathered into the
-    remembered data folder and their configs point there (that is the data folder's own job)."""
+    remembered data folder and their configs point there (that is the data folder's own job) - but for files that a run
+    config of another Strata folder names: that folder still runs from them, so they stay unless `move` says otherwise."""
     settings = load_settings()
     remembered = Path(settings["data_dir"]) if settings.get("data_dir") else home().parent / "Strata-data"
     dest = Path(requested).expanduser().resolve() if requested else remembered
@@ -6129,12 +6333,17 @@ def data_folder(requested: str | None, move: bool = False, yes: bool = True, set
         if not held:
             move = True                                 # nothing to lose track of: the new folder becomes the default
     seen = set()
+    running_from = "" if move else other_configs_text(settings)
     for folder in sources:
         key = os.path.normcase(str(folder))
         if key in seen:
             continue
         seen.add(key)
         if same_folder(folder, dest) or not has_data(folder):
+            continue
+        if any(os.path.normcase(str(folder / d) + os.sep) in running_from for d in DATA_ITEMS):
+            elsewhere.append(folder)
+            say(f"  Models in {folder} stay there: another Strata folder runs from them (--move-data moves them to {dest}).")
             continue
         if not same_drive(folder, dest):
             elsewhere.append(folder)                    # another drive: used where it is (no 70 GB copy)
@@ -6620,14 +6829,20 @@ def hardware_key(cfg: dict) -> str:
     if isinstance(sel, str):
         sel = gpu_sel(sel)
     if cfg.get("backend") == "hip":
-        gl = hip_config_cards(sel)
+        gl, here = hip_config_cards(sel), amd_gpus()
     else:
-        gl = [gpu_info(i) or {} for i in sel] if isinstance(sel, list) else [gpu_info(sel) or {}]
+        gl, here = [gpu_info(i) or {} for i in sel] if isinstance(sel, list) else [gpu_info(sel) or {}], gpus()
+    # a card with a twin that is not in use is named by its slot too: two cards of one name can sit on links of another width
+    same = lambda a, b: (a.get("arch"), round(a.get("vram_gb", 0), 1)) == (b.get("arch"), round(b.get("vram_gb", 0), 1))  # noqa: E731
+    twins = any(sum(same(x, y) for y in here) > sum(same(x, y) for y in gl) for x in gl if x)
     g = {"name": " + ".join(x.get("name", "?") for x in gl), "vram_gb": sum(x.get("vram_gb", 0) for x in gl)}
     a = cfg.get("args", [])
     ctx = a[a.index("--max-context") + 1] if "--max-context" in a else "?"
+    kv = a[a.index("--kv") + 1] if "--kv" in a[:-1] else "int8"
     return "|".join([g.get("name", "?"), f"{g.get('vram_gb', 0):.0f}GB", cpu_info()[0], f"{ram_gb():.0f}GB",
-                     cfg.get("model_name", "?"), ctx, "images" if "--vision" in a else "text"])
+                     cfg.get("model_name", "?"), ctx, "images" if "--vision" in a else "text"]
+                    + ([f"kv {kv}"] if kv != "int8" else [])
+                    + (["slot " + "+".join(str(x.get("bus") or x.get("index")) for x in gl)] if twins else []))
 
 
 def calibrate_config(cfg_path: Path) -> bool:
@@ -7230,6 +7445,9 @@ def ensure_engine_for(cards, cfg_path: Path, cfg: dict, yes: bool) -> dict:
     missing = [g for g in cards if not (engine_runs_on(g) if tk == 13 else engine_runs_on(g, tk))]
     if not missing:
         return cfg
+    if not nvidia_open():
+        fail("the installed engine has no code for " + ", ".join(f"{g['name']} (sm_{g['arch']})" for g in missing),
+             release_source.NO_NVIDIA)
     acquisition.require("an engine with code for " + ", ".join(f"{g['name']} (sm_{g['arch']})" for g in missing),
                         ("START-HERE.bat --setup" if WIN else "./setup.sh --setup") + " (it compiles the engine for these cards)")
     eng = engine_dir(tk)
@@ -7268,6 +7486,8 @@ def engine_lib_dirs(eng: Path, toolkit=13) -> list:
 def use_cuda12(cards, cfg_path: Path, cfg: dict, yes: bool) -> dict:
     """A model on the CUDA 13 engine now has a Pascal / Volta card (a --gpus at start): the model's config moves to
     the experimental CUDA 12 engine (one engine per model; its other models keep theirs)."""
+    if not nvidia_open() and not os.environ.get("STRATA_PREBUILT_URL"):
+        fail("the installed engine has no code for this card", release_source.NO_NVIDIA)
     acquisition.require("the experimental CUDA 12 engine")
     old = min(int(g["arch"]) for g in cards)
     acquisition.require("the experimental CUDA 12 engine for sm_%d" % old,
@@ -7398,12 +7618,13 @@ def control_engine_step(gpu, vision):
             # (STRATA_ALLOW_NO_ENGINE: the person said yes to "download the model anyway").  The app does not stop (owner decision
             # 2026-10-18): it says so in its download card and still downloads the model.
             fail(plain or "no engine is installed for this PC",
-                 "get the engine that matches this graphics card (`strata update`, or the app's Settings), then run this again; "
+                 "./setup.sh in the Strata folder compiles the engine for an AMD card on Linux; an engine package of your own goes in with "
+                 "`strata update --feed <where it is>`. Then run this again; "
                  "nothing was downloaded and files already downloaded are kept")
         eng = home() / "engine"
         meta = {"version": "99.0.0", "source": "local", "component": "missing"}   # its version is checked when it loads
         warn(f"{plain + ' ' if plain else ''}no engine is installed for this PC yet ({e}). The model is downloaded and prepared now; "
-             "install the engine component for your GPU (the app's Settings, or the Terminal) before loading it")
+             "put an engine for your GPU in place (docs/INSTALL.md) before loading it")
     if vision != "none":
         if (eng / VEXE).is_file():
             ok(f"image encoder: {eng / VEXE} (carried by the engine component)")
@@ -7422,9 +7643,7 @@ def engine_step(a, gpu, hip, amd, cuda_tk, vision):
     if hip and WIN:                                    # AMD on Windows: the ready-made HIP engine (no compiler)
         eng = None if a.build else get_prebuilt_hip(a.prebuilt, gpu)
         if eng is None:
-            fail("no ready-made AMD engine for this Strata version" + (" (--build)" if a.build else ""),
-                 "compiling it on Windows: tools\\hip\\build_windows.bat makes strata-windows-x64-hip.zip, then run "
-                 "START-HERE.bat --backend hip --prebuilt <its dist folder> (docs/AMD_HIP.md)")
+            fail("no AMD engine to install" + (" (setup cannot compile it on Windows: --build)" if a.build else ""), release_source.NO_WINDOWS_ENGINE)
         gpu = hip_card(eng, gpu, amd)
         a.gpu = gpu["index"] if gpu["count"] > 1 else a.gpu
     else:
@@ -7776,7 +7995,7 @@ def dsv41_engine_dir(eng: Path) -> Path:
 
 
 def dsv41_manual_steps(eng: Path) -> str:
-    return (f"If you downloaded the DeepSeek engine package from the release page (the file strata-dsv41-...-{'windows' if WIN else 'linux'}-....{'zip' if WIN else 'tar.gz'}), "
+    return (f"If you have a DeepSeek engine package (a file strata-dsv41-...-{'windows' if WIN else 'linux'}-....{'zip' if WIN else 'tar.gz'}), "
             f"run the same command again with --dsv41-package PATH-OF-THE-FILE (strata launch accepts it too), or put the file in {dsv41_engine_dir(eng)} "
             "and run it again. Strata checks it before it is used.")
 
@@ -7798,7 +8017,11 @@ def get_dsv41_engine(eng: Path, hip: bool, package: str | None = None) -> Path |
             return exe
     acquisition.require("the DeepSeek engine")
     from strata_cli import update_cmd
-    source = update_cmd._feed_source(argparse.Namespace(feed=None), root.parent)
+    try:
+        source = update_cmd._feed_source(argparse.Namespace(feed=None), root.parent)
+    except release_source.NoReleases:
+        say(f"  {release_source.SOURCE['project']} publishes no DeepSeek engine, and no other source was named (STRATA_UPDATE_FEED).")
+        return None
     say("  Downloading the DeepSeek engine (its own package, separate from the Strata engine) ...")
     hw = None
     if hip:
@@ -8044,8 +8267,8 @@ def install_dsv41(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted, 
         if os.environ.get("STRATA_VERBOSE") == "1" or "--verbose" in sys.argv:
             say("  Details for developers: build it with cmake -DSTRATA_BUILD_DSV41=ON and point STRATA_DSV41_EXE at it.")
         fail("DeepSeek's engine is not available for this computer yet",
-             "Supported graphics cards: NVIDIA RTX 30 and RTX 50 series, and the Radeon AI PRO R9700. " + dsv41_manual_steps(eng)
-             + " Or update Strata later (a newer version may add your card), or pick another model. Nothing has been downloaded.")
+             f"{release_source.SOURCE['project']} has no ready-made one. " + dsv41_manual_steps(eng)
+             + " Or pick another model. Nothing has been downloaded.")
     ok(f"engine: {exe}")
 
     step(5, f"downloading {fam['title']} {model}")
@@ -8476,7 +8699,7 @@ def main() -> int:
     ap.add_argument("--set-default-data-dir", action="store_true",
                     help="with --data-dir: remember the new folder as the data folder without moving anything")
     ap.add_argument("--models-dir", help="where the GGUF files go (default: <data folder>/models)")
-    ap.add_argument("--dsv41-package", metavar="FILE", help="DeepSeek: the engine package you downloaded from the release page (a .tar.gz or .zip, "
+    ap.add_argument("--dsv41-package", metavar="FILE", help="DeepSeek: an engine package you have (a .tar.gz or .zip, "
                                                            "or its unpacked folder); it is checked and installed instead of being fetched")
     ap.add_argument("--gguf-dir", help="use GGUF files you already have (a folder with every shard: "
                                        "<name>-00001-of-0000N.gguf ... -0000N-of-0000N.gguf)")
@@ -8488,7 +8711,7 @@ def main() -> int:
                          "starting the model (UPDATE.bat / update.sh run it after a git pull)")
     ap.add_argument("--rollback-engine", action="store_true",
                     help="put back the engine an update replaced (kept in engine/.previous), and keep the current one there")
-    ap.add_argument("--build", action="store_true", help="compile the engine instead of using the ready-made one")
+    ap.add_argument("--build", action="store_true", help="compile the engine instead of using the one --prebuilt names")
     ap.add_argument("--source", choices=SOURCES, default=None,
                     help="where the model files come from: auto (default: Hugging Face), huggingface or modelscope "
                          "(mainland China: the same files, checked against ModelScope's published SHA-256; "
@@ -8501,7 +8724,7 @@ def main() -> int:
                          "engine; CUDA 12 (experimental) when a chosen card is older than CUDA 13 supports (Pascal, "
                          "Volta). 12 also runs with an older driver (Windows 528+, Linux 525+). docs/OLDER_GPUS.md")
     ap.add_argument("--prebuilt", default=os.environ.get("STRATA_PREBUILT_URL", PREBUILT_URL),
-                    help="where the ready-made engine is (a URL folder or a local folder)")
+                    help="a ready-made engine of your own: a URL folder or a local folder (default: none, the engine is compiled here)")
     ap.add_argument("--check", action="store_true", help="only check this PC and exit")
     ap.add_argument("--calibrate", action="store_true",
                     help="tune the engine's settings for this PC (about 15-30 minutes, longer on a slow card), then start the model")
@@ -8525,6 +8748,9 @@ def main() -> int:
                     help="the draft layer (MTP): off starts the model without it, which frees about 1 GB of graphics memory "
                          "for the expert cache and takes less RAM, at the price of speed; it is kept in the run config "
                          "(\"mtp\": false) and a later setup run does not undo it. on: back to the default")
+    ap.add_argument("--force", action="store_true",
+                    help="with --parallel: start even when the start-up self-test finds every request would run slower at this "
+                         "count and context (the slots K/V read from RAM; fewer slots just queue the rest and need no --force)")
     ap.add_argument("--parallel", type=int, metavar="N",
                     help="up to N requests decode together (batch slots, opt-in; default: one at a time, the others "
                          "wait). Each slot takes VRAM from the expert cache; setup says what it recommends")
@@ -8536,8 +8762,8 @@ def main() -> int:
                     help="from a 64K context: keep the KV cache in RAM and only the attention's window in VRAM (more "
                          "experts fit on the GPU); auto: when the RAM has room for it")
     ap.add_argument("--backend", choices=["cuda", "hip", "sycl"],
-                    help="cuda = NVIDIA (default), hip = AMD RX 7900 / 7800 / 7700 XT, RX 9060 XT / 9070 / AI PRO R9700 on "
-                         "Linux or Windows (chosen by itself when the PC has no NVIDIA card Strata can use), "
+                    help="hip = AMD (default) RX 7900 / 7800 / 7700 XT, RX 9060 XT / 9070 / AI PRO R9700 on "
+                         "Linux or Windows, cuda = NVIDIA: not supported by this project, "
                          "sycl = Intel Arc, EXPERIMENTAL: Linux, built from source (docs/INTEL_ARC.md)")
     ap.add_argument("--skip-build", action="store_true", help=argparse.SUPPRESS)
     a = ap.parse_args()
@@ -8595,6 +8821,8 @@ def main() -> int:
     # tuning and updating look for and gather the model files (data_folder).
     plain_start = bool(have) and not (a.setup or a.model or a.family or a.check or a.no_start or a.update
                                       or a.calibrate or a.rollback_engine or a.data_dir)
+    if not (plain_start or a.update or a.rollback_engine or (have and a.calibrate and not (a.setup or a.check))):
+        stop_without_engine(a)
     models_dir_given = a.models_dir is not None
     data, elsewhere = data_folder_in_place() if plain_start else data_folder_for(a)   # the model files
     roots = [data, *elsewhere]
@@ -8679,6 +8907,7 @@ def main() -> int:
             return start(have[pick - 1], a.port, run_gpu, yes=a.yes, layer_split=a.layer_split,
                      keep={"host": a.host, "api_key": a.api_key, "draft_vocab": a.draft_vocab,
                            "vram_reserve_mib": a.vram_reserve_mib, "open_browser": a.browser})
+        stop_without_engine(a)
         data, elsewhere = data_folder_for(a)      # "install another model": now the model files are gathered
         roots = [data, *elsewhere]
         if not models_dir_given:
@@ -8689,34 +8918,18 @@ def main() -> int:
     found = gpus()
     amd = amd_gpus()
     amd_ok = [g for g in amd if amd_problem(g) is None]
+    # [rdna3 fork] an AMD card Strata can use is the one it uses, also beside an NVIDIA card; an NVIDIA card alone got this far only with
+    # an engine the person named (stop_without_engine)
+    hip = a.backend == "hip" or (a.backend is None and (bool(amd_ok) or not found))
+    if a.backend is None and found and amd_ok:
+        say("  This PC has NVIDIA and AMD cards; Strata-rdna3 is for AMD cards and uses " + ", ".join(g["name"] for g in amd_ok) + ".")
     # older NVIDIA GPUs (Pascal / Volta): the experimental CUDA 12 engine, when chosen (docs/OLDER_GPUS.md)
-    OLD_GPUS = OLD_GPUS or old_gpus_opt_in(found, named_gpus(a.gpu, a.gpus), a.cuda,
-                                           other=bool(amd_ok) or a.backend == "hip")
-    if OLD_GPUS and a.backend != "hip":
+    if not hip:
+        OLD_GPUS = OLD_GPUS or old_gpus_opt_in(found, named_gpus(a.gpu, a.gpus), a.cuda,
+                                               other=bool(amd_ok))
+    if OLD_GPUS and not hip:
         warn(f"older NVIDIA GPUs (Pascal / Volta) can be used ({OLD_GPUS}): experimental, through a second engine "
              "built with CUDA 12 (docs/OLDER_GPUS.md)")
-    nv_ok = any(gpu_problem(g) is None for g in found)
-    hip = a.backend == "hip" or (a.backend is None and not nv_ok and bool(amd_ok))
-    if a.backend is None and nv_ok and amd_ok:
-        # both kinds of card: asked (a first run on such a PC used to take NVIDIA without mentioning the Radeon)
-        say()
-        say("  This PC has NVIDIA and AMD cards Strata can use:")
-        say("  1) NVIDIA: " + ", ".join(f"{g['name']} ({g['vram_gb']:.0f} GB)" for g in found if gpu_problem(g) is None)
-            + "   (recommended)")
-        say("  2) AMD: " + ", ".join(f"{g['name']} ({g['vram_gb']:.0f} GB{', unified memory' if g.get('uma') else ''})"
-                               for g in amd_ok)
-            + f"   ({'the ready-made AMD engine' if WIN else 'compiled here'}, pictures on"
-              " - docs/AMD_HIP.md)")
-        say("  One engine drives the cards of one make: a model is never split across NVIDIA and AMD cards, and two models at the same")
-        say("  time, one on each, is not supported yet.")
-        from strata_control import gpu_fit
-        bigger = gpu_fit.other_vendor_note([{**g, "vendor": "nvidia", "usable": gpu_problem(g) is None} for g in found] +
-                                           [{**g, "vendor": "amd", "usable": True} for g in amd_ok], "nvidia")
-        if bigger:
-            say("  " + bigger)
-        hip = ask("Which cards?", ["1", "2"], "1", a.yes or a.check) == "2"
-        if a.check and not hip:
-            say(f"  (the AMD card: {'START-HERE.bat' if WIN else './setup.sh'} --backend hip)")
     cuda_tk = 13                                       # NVIDIA: the toolkit of this model's engine (cuda_choice)
     if hip:                                            # AMD: compiled here; Windows: ready-made
         if WIN and a.gpus:
@@ -8748,7 +8961,8 @@ def main() -> int:
             chosen = [gpu]
         else:
             gpu = min(usable, key=amd_rank)            # a discrete card before an APU, then the most memory
-            chosen = [gpu]
+            chosen = amd_choose_together(a, usable) or [gpu]
+            gpu = chosen[0]
             if len(usable) > 1 and any(g.get("uma") for g in usable) != all(g.get("uma") for g in usable):
                 others = [g for g in usable if g is not gpu]
                 say(f"  Using GPU {gpu['index']} ({gpu['name']}); setup recommends the card with its own memory over "
@@ -9037,7 +9251,8 @@ def main() -> int:
         say(f"  Its license: {MODELS[model]['license']}")
     tag = fam["tag"] + model                           # names of the pack, config and start script
     small = min(x["vram_gb"] for x in chosen)         # each card keeps its layers' KV of the whole context
-    rec_ctx = 32768 if small < 14 else 65536 if small < 20 else 131072
+    from strata_control import gpu_fit
+    rec_ctx = gpu_fit.context_for(small)
     if budget is not None:                             # UD-Q4_K_XL: every GB of KV is a GB fewer of cached experts
         rec_ctx = 8192 if small < 14 else 32768
     # #406: the RAM rule is part of the recommendation (the smaller of the two), no longer a cap over the user's choice
@@ -9232,18 +9447,22 @@ def main() -> int:
         not prepared_done(model, models_dir) else 0.0
     margin = 2 if mtp_have else 8                      # working room: a guess, not bytes that will be written
     mtp_fetch = 5.2 if (not mtp_have and not ready and a.mtp != "off") else 0.0      # the draft layer's tensors step 6 fetches (strata_control.discovery.MTP_FETCH_GB)
-    real = to_fetch + prep_gb + mtp_fetch + \
-        (40 if q2_avx and not pack_bin else 0) + (1 if vision != "none" else 0) + \
-        (MODELS[model]["arena_gb"] + 1 if low_ram and not q2_avx and not pack_bin else 0)
-    need = real + margin
-    free_now = free_gb(models_dir)
-    if free_now < real:
-        fail(f"not enough free disk space in {models_dir}: need ~{real:.0f} GB, {free_now:.0f} GB free" +
-             (f" ({on_disk:.0f} GB of the model is already there)" if on_disk >= 1 and not have_model else ""),
-             ("use --data-dir on a bigger drive (strata launch --data-dir)" if CONTROL else "use --models-dir on a bigger drive"))
-    if free_now < need:
-        warn(f"little free disk space in {models_dir}: {free_now:.0f} GB free for about {real:.0f} GB of files. "
-             "Setup goes on and should fit; free up space if it stops")
+    pack_gb = 40 if q2_avx and not pack_bin else MODELS[model]["arena_gb"] + 1 if low_ram and not pack_bin else 0
+    drives = disk_needs([(models_dir, to_fetch + prep_gb), (Path(a.models_dir), 1 if vision != "none" else 0),
+                         (pack_now, pack_gb), (data / "mtp", mtp_fetch)])
+    for folder, real in drives:
+        probe = folder
+        while not probe.exists() and probe != probe.parent:
+            probe = probe.parent
+        free_now, main_drive = free_gb(probe), folder == Path(models_dir)
+        if free_now < real:
+            fail(f"not enough free disk space in {folder}: need ~{real:.0f} GB, {free_now:.0f} GB free" +
+                 (f" ({on_disk:.0f} GB of the model is already there)" if main_drive and on_disk >= 1 and not have_model else ""),
+                 "use --data-dir on a bigger drive (strata launch --data-dir)" if CONTROL else "use --models-dir on a bigger drive" if main_drive
+                 else "this is the pack or the draft layer, beside setup's own files: free up space there, or run setup from a folder on a bigger drive")
+        if free_now < real + margin:
+            warn(f"little free disk space in {folder}: {free_now:.0f} GB free for about {real:.0f} GB of files. "
+                 "Setup goes on and should fit; free up space if it stops")
 
     # ---- 3. python packages
     step(3, "Python packages")
@@ -9259,6 +9478,8 @@ def main() -> int:
     if (ready or family == "gyro") and meta.get("source") != "local" and \
             tuple(int(x) for x in str(meta.get("version", "0")).split(".")[:4] if x.isdigit()) < MODELS[model]["engine"]:
         # a ready-made engine from before NVFP4 / Gyro cannot read these experts: one compiled from this source can
+        if hip:                                        # Windows: the engine the person built or named is too old
+            fail(f"the ready-made engine {meta.get('version')} has no {'NVFP4' if ready else 'Gyro'} experts yet", release_source.NO_WINDOWS_ENGINE)
         warn(f"the ready-made engine {meta.get('version')} has no {'NVFP4' if ready else 'Gyro'} experts yet: compiling "
              "the engine from this source")
         eng = build_engine(gpu, vision, a.yes, llama, toolkit=cuda_tk)
@@ -9601,7 +9822,7 @@ def main() -> int:
         else:
             table = hipblaslt_table(gpu["arch"], lib_dirs, meta.get("hipblaslt_version"), [eng / "tuning"])
             if table:
-                cfg["env"] = {"STRATA_HIPBLASLT_TUNING": str(table)}
+                cfg.setdefault("env", {})["STRATA_HIPBLASLT_TUNING"] = str(table)
         if GFX1103_OPT_IN and gfx_arch_is(gpu["arch"], "gfx1103") and not WIN:
             # the 780M's KFD queues are evicted (a GPU reset) while transparent huge pages move the pinned expert arena
             cfg.setdefault("env", {})["STRATA_NO_ARENA_THP"] = "1"
@@ -9678,6 +9899,14 @@ def main() -> int:
     if a.parallel is not None:
         if a.parallel >= 2:
             cfg["parallel"] = a.parallel
+            # [claude 12-21] the engine's start-up self-test measures what this machine runs; a start that runs the asked count
+            # much slower (fewer than half the slots, one at a time, slots streamed from RAM) stops with the measurement and a
+            # suggestion unless --force ("force_parallel": true)
+            if a.force:
+                cfg["force_parallel"] = True
+                warn("parallel requests: --force - started even where the start-up self-test finds them much slower than asked")
+            else:
+                cfg.pop("force_parallel", None)
             for i, line in enumerate(parallel_note(a.parallel, [g.get("vram_gb", 0.0) for g in chosen],
                                                    MODELS[model]["arena_gb"], ctx, kv, streaming)):
                 (ok if i == 0 else warn)(line)

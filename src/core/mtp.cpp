@@ -1,10 +1,17 @@
 // src/core/mtp.cpp - see include/strata/core/mtp.hpp.
 #include "strata/core/mtp.hpp"
+#if __has_include("strata/core/geometry_selected.hpp")
+#include "strata/core/mixer_guard.hpp"
+#endif
+#if __has_include("strata/core/geometry_selected.hpp")
+#include "strata/core/mtp_batch.hpp"
+#endif
 #include "strata/core/pin_budget.hpp"
 #include "strata/kernels/qsa_prompt_attn.hpp"
 #include "strata/core/coupled_draft.hpp"
 #include "strata/core/spec_prob.hpp"
 #include "strata/core/on_device.hpp"
+#include "strata/core/record.hpp"
 #include "strata/core/progress.hpp"
 
 #include "strata/core/native_head.hpp"
@@ -274,7 +281,11 @@ float mtp_half_to_float(uint16_t h) {
 
 bool MtpDrafter::make_hc_r8(std::string& err) {
     static const bool want = [] { const char* v = std::getenv("STRATA_MTP_GR_R8"); return v != nullptr && v[0] == '1'; }();
+#if __has_include("strata/core/geometry_selected.hpp")
+    if ((!want && !weights_only_) || hc_r8_[0] != nullptr) return true;
+#else
     if (!want || hc_r8_[0] != nullptr) return true;
+#endif
     if (!hc_r8_allowed_) {
         std::fprintf(stderr, "strata mtp: STRATA_MTP_GR_R8=1 is off: a draft chain may run beside a verify window on this card "
                              "(--pipeline-windows), and two grid-barrier kernels on one card deadlock\n");
@@ -417,7 +428,10 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     if (ple_ss_ == nullptr) ple_ss_ = &ss;
     max_t_ = max_t;
     rt_dir_ = rt_dir;
-    if (max_t < 1 || max_t > strata::kernels::kVerifyMaxT) { err = "mtp: max_t out of range"; return false; }
+    if (max_t < 1 || max_t > std::min((int) strata::kernels::kVerifyMaxT, kMaxRows)) {
+        err = "mtp: a window of " + std::to_string(max_t) + " rows; the MTP drafter takes 1 to " + std::to_string(kMaxRows) + " (--spec)";
+        return false;
+    }
     if (shared != nullptr) {
         if (shared->device_ != device_ || shared->g_ != &g || shared->dense_ == nullptr ||
             shared->experts_ == nullptr || shared->rt_dir_ != rt_dir) {
@@ -544,6 +558,12 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
                               "self_attn.v_proj.weight", "self_attn.o_proj.weight", "mlp.shared_expert.gate_proj.weight",
                               "mlp.shared_expert.up_proj.weight", "mlp.shared_expert.down_proj.weight"};
     for (const char* n : required) if (!q8(n)) { err = std::string("mtp: ") + n + " is missing (q8_0)"; return false; }
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (weights_only_) {
+        std::fprintf(stderr, "strata mtp: draft layer loaded for the batch slots, %.0f MiB\n", (double) vram_ / 1048576.0);
+        return true;
+    }
+#endif
 
     // ---- the layer's own K/V (dense attention: no indexer state is read)
     const strata::kernels::QsaShapes s = shapes_of(g);
@@ -692,7 +712,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
 #endif
     if (!prio && cudaStreamCreateWithFlags(&cs_, cudaStreamNonBlocking) != cudaSuccess) { err = "mtp: stream"; return false; }
 #if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
-    strata_streams::mark_critical(cs_, "mtp");   // [claude 12-21] rel21b: the host waits on it mid-window (hazard rule, hip_compat)
+    strata_streams::mark_critical(cs_, "mtp", strata_streams::Role::beside);   // [claude 12-21] rel21b: the host waits on it mid-window (hazard rule, hip_compat)
 #endif
 #if !defined(STRATA_USE_HIP)
     if (cudaStreamCreateWithFlags(&side_, cudaStreamNonBlocking) != cudaSuccess ||
@@ -906,7 +926,11 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
     if (!wo) { err = "mtp: output.weight is missing"; return false; }
     n_vocab_ = wo->ne1;
     if (head == nullptr || !head->loaded()) { err = "mtp: the draft layer needs the native head (--native)"; return false; }
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (!weights_only_ && head_logits_ == nullptr &&
+#else
     if (head_logits_ == nullptr &&
+#endif
         cudaMalloc((void**) &head_logits_, (size_t) max_t_ * (size_t) n_vocab_ * sizeof(float)) != cudaSuccess) {
         err = "mtp: the draft logits do not fit";
         return false;
@@ -1591,6 +1615,7 @@ bool finish_capture(cudaStream_t cs, bool ok, cudaGraphExec_t& exec, const char*
 #if __has_include("strata/core/geometry_selected.hpp")
 // [claude 12-20] mtpfast: a draft graph as own packets (own_dispatch.hpp) once its replay is verified, else hipGraphLaunch
 cudaError_t MtpDrafter::glaunch(cudaGraphExec_t x) {
+    STRATA_MIXER_LAUNCH(device_, cs_, "an MTP drafter's round");   // (debug builds)
 #if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
     // STRATA_MTP_OWN_DISPATCH=0: plain graph launches for the draft graphs (default: own packets)
     static const bool mtp_od = [] { const char* v = std::getenv("STRATA_MTP_OWN_DISPATCH"); return v == nullptr || v[0] != '0'; }();
@@ -1618,17 +1643,19 @@ bool MtpDrafter::capture_prefill(int T, std::string& err) {
     if (prefill_exec_[T]) return true;
     using namespace strata::kernels;
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
-    copy_i32_from_mapped(tok_, m_tok_, T, cs_);
-    copy_i32_from_mapped(step_, m_step_, (int64_t) T * 4, cs_);
-    copy_i32_from_mapped(pos_, m_pos_, (int64_t) T * g_->n_head, cs_);
-    const bool ok = record_forward(T, -1, cs_, err);   // K/V only, rows [0, T)
+    const bool ok = recorded("mtp", err, [&] {
+        copy_i32_from_mapped(tok_, m_tok_, T, cs_);
+        copy_i32_from_mapped(step_, m_step_, (int64_t) T * 4, cs_);
+        copy_i32_from_mapped(pos_, m_pos_, (int64_t) T * g_->n_head, cs_);
+        return record_forward(T, -1, cs_, err);   // K/V only, rows [0, T)
+    });
     return finish_capture(cs_, ok, prefill_exec_[T], "prefill", err);
 }
 
 bool MtpDrafter::capture_prefill_dev(int T, std::string& err) {
     if (prefill_dev_exec_[T]) return true;
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
-    const bool ok = record_forward(T, -1, cs_, err);   // K/V only, rows [0, T); tok_/step_/pos_ filled before launch
+    const bool ok = recorded("mtp", err, [&] { return record_forward(T, -1, cs_, err); });   // K/V only, rows [0, T); tok_/step_/pos_ filled before launch
     return finish_capture(cs_, ok, prefill_dev_exec_[T], "prefill (device inputs)", err);
 }
 
@@ -1651,12 +1678,19 @@ bool MtpDrafter::precapture_steps(std::string& err) {
     return true;
 }
 
+// what a recording sets for the launches it makes, also after one that threw
+void MtpDrafter::record_over() {
+    coupled_rec_ = false;
+    g_mp.base = -1;
+}
+
 bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
     cudaGraphExec_t& exec = coupled ? round_exec_c_[T] : round_exec_[T];
     if (exec) return true;
     g_mp.init();   // (its allocation before the capture)
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
-    const bool ok = record_round_graph(T, coupled, err);
+    const bool ok = recorded("mtp", err, [&] { return record_round_graph(T, coupled, err); });
+    record_over();
     return finish_capture(cs_, ok, exec, coupled ? "round (coupled)" : "round", err);
 }
 
@@ -1667,8 +1701,12 @@ bool MtpDrafter::capture_all(int T, int max_steps, bool coupled, std::string& er
     if (exec) return true;
     g_mp.init();   // (its allocation before the capture)
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
-    bool ok = record_round_graph(T, coupled, err);
-    for (int j = 1; ok && j < max_steps; ++j) ok = record_step_graph(j, coupled, err);
+    const bool ok = recorded("mtp", err, [&] {
+        bool good = record_round_graph(T, coupled, err);
+        for (int j = 1; good && j < max_steps; ++j) good = record_step_graph(j, coupled, err);
+        return good;
+    });
+    record_over();
     return finish_capture(cs_, ok, exec, coupled ? "round+steps (coupled)" : "round+steps", err);
 }
 
@@ -1726,7 +1764,8 @@ bool MtpDrafter::capture_step(int j, bool coupled, std::string& err) {
     if (exec) return true;
     g_mp.init();   // (its allocation before the capture)
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
-    const bool ok = record_step_graph(j, coupled, err);
+    const bool ok = recorded("mtp", err, [&] { return record_step_graph(j, coupled, err); });
+    record_over();
     return finish_capture(cs_, ok, exec, coupled ? "step (coupled)" : "step", err);
 }
 
@@ -1825,6 +1864,113 @@ bool MtpDrafter::reserve_prefill(int64_t n, std::string& err) {
     return true;
 }
 
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude 12-24] STRATA_MTP_BATCH_TEST=N (measurement only; STRATA_MTP_BATCH_WINDOW=W cells, default 4096): beside every solo round, one batched round
+// (mtp_batch.hpp) of N slots, slot i with the inputs of i rounds ago: its drafts against the solo ones, both against the text, and its time.
+struct MtpBatchTest {
+    static constexpr int H = MtpBatch::kSlots, RT = 8;   // rounds kept, rows a round
+    int n = -1, W = 4096;
+    MtpBatch b;
+    float* hold = nullptr;   // [H * RT rows], then kRows of a prompt batch
+    struct Rd { int T = 0; int64_t p = 0; int32_t tok[RT] = {}, solo = -1; };
+    std::vector<Rd> rd;
+    std::vector<std::vector<int32_t>> got;
+    int64_t same = 0, cmp = 0, hs = 0, hb = 0, hn = 0, timed = 0;
+    double ms = 0;
+    int64_t bk[8][3] = {};
+    bool on(MtpDrafter& d) {
+        if (n < 0) {
+            const char* e = std::getenv("STRATA_MTP_BATCH_TEST");
+            n = e ? std::atoi(e) : 0;
+            if (const char* w = std::getenv("STRATA_MTP_BATCH_WINDOW")) W = std::atoi(w);
+            std::string err;
+            const size_t row = (size_t) d.g_->hc * (size_t) d.g_->n_embd * 4;
+            if (n > 0 && (!b.init(d, n, W, err) || cudaMalloc((void**) &hold, (H * RT + MtpBatch::kRows) * row) != cudaSuccess)) {
+                std::fprintf(stderr, "strata mtp batch test: %s\n", err.c_str());
+                n = 0;
+            }
+        }
+        return n > 0;
+    }
+    void restart() {
+        for (int i = 0; i < n; ++i) b.reset(i);
+        rd.clear(); got.clear();
+    }
+    void prompt(MtpDrafter& d, const float* R, const int32_t* nxt, int64_t cnt, int64_t cell0) {
+        if (!on(d)) return;
+        rd.clear(); got.clear();   // (the rings: a prompt that does not continue them empties them)
+        const size_t row = (size_t) d.g_->hc * (size_t) d.g_->n_embd;
+        float* const at = hold + (size_t) H * RT * row;
+        std::string err;
+        for (int64_t c = 0; c < cnt; c += MtpBatch::kRows) {
+            const int T = (int) std::min<int64_t>(MtpBatch::kRows, cnt - c);
+            cudaMemcpy(at, R + (size_t) c * row, (size_t) T * row * 4, cudaMemcpyDeviceToDevice);
+            for (int i = 0; i < n; ++i) {
+                MtpBatch::Row rows[MtpBatch::kRows];
+                for (int t = 0; t < T; ++t) rows[t] = {nxt[c + t], i, (int32_t) (cell0 + c + t), H * RT + t};
+                if (!b.round(hold, rows, T, 0, nullptr, nullptr, err)) { std::fprintf(stderr, "strata mtp batch test: %s\n", err.c_str()); n = 0; return; }
+            }
+        }
+    }
+    void after(MtpDrafter& d, int T, const int32_t* tokens, int64_t p, int32_t draft) {
+        if (!on(d) || T > RT) return;
+        if (!rd.empty() && rd.back().p + rd.back().T != p) restart();
+        const size_t row = (size_t) d.g_->hc * (size_t) d.g_->n_embd;
+        const int m = (int) rd.size();
+        Rd r;
+        r.T = T; r.p = p; r.solo = draft;
+        std::memcpy(r.tok, tokens, (size_t) T * 4);
+        cudaMemcpy(hold + (size_t) (m % H) * RT * row, d.window_R_, (size_t) T * row * 4, cudaMemcpyDeviceToDevice);
+        cudaDeviceSynchronize();
+        if (m > 0) {   // the text decides the last round's draft
+            ++hn;
+            hs += rd.back().solo == tokens[0];
+        }
+        rd.push_back(r);
+        got.emplace_back((size_t) n, -1);
+        const int S = std::min(n, m + 1);
+        std::vector<MtpBatch::Row> last, more;
+        for (int i = 0; i < S; ++i) {
+            const Rd& q = rd[(size_t) (m - i)];
+            for (int t = 0; t < q.T; ++t) (t == q.T - 1 ? last : more).push_back({q.tok[t], i, (int32_t) (q.p + t), ((m - i) % H) * RT + t});
+        }
+        int32_t out[MtpBatch::kSlots];
+        std::string err;
+        bool ok = true;
+        if (last.size() + more.size() > (size_t) MtpBatch::kRows) {   // (a long suffix draft was accepted: the K/V rows first)
+            for (size_t c = 0; ok && c < more.size(); c += MtpBatch::kRows) ok = b.round(hold, more.data() + c, (int) std::min<size_t>(MtpBatch::kRows, more.size() - c), 0, nullptr, nullptr, err);
+            more.clear();
+        }
+        last.insert(last.end(), more.begin(), more.end());
+        const Clock::time_point t0 = Clock::now();
+        if (!ok || !b.round(hold, last.data(), (int) last.size(), S, out, nullptr, err)) { std::fprintf(stderr, "strata mtp batch test: %s\n", err.c_str()); n = 0; return; }
+        const double el = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        if (S == n && m > 100) { ms += el; ++timed; }
+        for (int i = 0; i < S; ++i) {
+            const size_t q = (size_t) (m - i);
+            ++cmp;
+            same += out[i] == rd[q].solo;
+            if (i == n - 1 && i > 0) {   // the last slot: every round once
+                const int32_t real = rd[q + 1].tok[0];
+                ++bk[q < 16 ? 0 : q < 64 ? 1 : q < 128 ? 2 : q < 256 ? 3 : 4][0];
+                bk[q < 16 ? 0 : q < 64 ? 1 : q < 128 ? 2 : q < 256 ? 3 : 4][1] += rd[q].solo == real;
+                bk[q < 16 ? 0 : q < 64 ? 1 : q < 128 ? 2 : q < 256 ? 3 : 4][2] += out[i] == real;
+            }
+        }
+        if (m % 200 == 199) report();
+    }
+    void report() const {
+        std::fprintf(stderr, "strata mtp batch test: %d slots, window %d: %lld of %lld drafts as the solo layer's; %.3f ms a round (%lld timed);", n, W, (long long) same,
+                     (long long) cmp, timed ? ms / (double) timed : 0.0, (long long) timed);
+        const char* const nm[5] = {"<16", "<64", "<128", "<256", "later"};
+        for (int i = 0; i < 5; ++i)
+            if (bk[i][0]) std::fprintf(stderr, " rounds %s: solo %.3f batch %.3f (%lld)", nm[i], (double) bk[i][1] / (double) bk[i][0], (double) bk[i][2] / (double) bk[i][0], (long long) bk[i][0]);
+        std::fprintf(stderr, "\n");
+    }
+};
+static MtpBatchTest g_mbt;
+#endif
+
 bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err,
                          bool sync) {
 #if defined(STRATA_GPU_METAL)
@@ -1832,6 +1978,9 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
     return strata::metal_engine::mtp_prefill(next_tokens, n, cell0, err);
 #endif
     const OnDevice on_device(device_);
+#if __has_include("strata/core/geometry_selected.hpp")
+    g_mbt.prompt(*this, R_rows, next_tokens, n, cell0);
+#endif
     const Clock::time_point t0 = Clock::now();
     const int64_t HCN = g_->hc * g_->n_embd;
     // cells the window can never reach again need no K/V
@@ -1850,7 +1999,10 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
     const int64_t NHp = g_->n_head, per_row = 1 + 4 + NHp;
     if (!per_group_sync && n > 0) {
         if (pf_cap_ < n * per_row) {
-            if (pf_dev_) cudaFree(pf_dev_);
+            if (pf_dev_) {
+                (void) cudaStreamSynchronize(cs_);   // the pass before may still copy from it
+                cudaFree(pf_dev_);
+            }
             pf_dev_ = nullptr;
             pf_cap_ = 0;
             if (cudaMalloc((void**) &pf_dev_, (size_t) (n * per_row) * sizeof(int32_t)) != cudaSuccess) {
@@ -2160,6 +2312,9 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     }
     for (int j = n; j < max_t_ - 1; ++j) { drafts[j] = 0; if (probs) probs[j] = 0.0f; }
     if (n_drafts) *n_drafts = n;
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (n > 0) g_mbt.after(*this, T, tokens, p, drafts[0]);
+#endif
     ms_draft += ms_since(t0);
     ++rounds;
     return true;

@@ -197,7 +197,7 @@ bool conversation_checkpoint_save(ConversationCheckpoint& c, const SessionState&
             const int slot = conversation_detail::ckpt_acquire(h, total);
             if (slot >= 0) {
                 auto* a = static_cast<uint8_t*>(h.area[slot]);
-                bool ok = copy(a, ss.gdn_state, z.gdn, error, HostSide::none, true) &&
+                bool ok = copy(a, STRATA_GDN_FLAT(ss), z.gdn, error, HostSide::none, true) &&
                           copy(a + off_ple, ss.ple_hist, n_ple, error, HostSide::none, true);
                 for (size_t j = 0; ok && j < layers; ++j) {
                     const auto& st = owned(ss, j);
@@ -234,7 +234,7 @@ bool conversation_checkpoint_save(ConversationCheckpoint& c, const SessionState&
     c.block_pos.assign_for_overwrite(layers * z.block_pos);
     auto failed = [&] { c.gdn.clear(); c.ple.clear(); c.tails.clear(); c.dead.clear(); c.block_pos.clear(); return false; };
     const auto D = HostSide::dst;
-    if (!copy(c.gdn.mutable_data(), ss.gdn_state, c.gdn.size(), error, D) ||
+    if (!copy(c.gdn.mutable_data(), STRATA_GDN_FLAT(ss), c.gdn.size(), error, D) ||
         !copy(c.ple.mutable_data(), ss.ple_hist, c.ple.size(), error, D)) return failed();
     for (size_t j = 0; j < layers; ++j) {
         const auto& st = owned(ss, j);
@@ -324,7 +324,7 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
     }
     const TClock::time_point t2 = TClock::now();
     const auto S = HostSide::src;
-    if (!copy(ss.gdn_state, c.gdn.data(), c.gdn.size(), error, S) ||
+    if (!copy(STRATA_GDN_FLAT(ss), c.gdn.data(), c.gdn.size(), error, S) ||
         !copy(ss.ple_hist, c.ple.data(), c.ple.size(), error, S)) return false;
     for (size_t j = 0; j < owned_qsa(ss); ++j) {
         const auto& st = owned(ss, j);
@@ -333,6 +333,9 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
             !copy(st.idx_block_pos, c.block_pos.data() + j * z.block_pos, z.block_pos, error, S)) return false;
         if (!c.ids.empty()) {
             const size_t row = c.ids.size() / strata::kernels::qsa_real_shapes().idx_block;
+#if __has_include("strata/core/geometry_selected.hpp")
+            if (st.kv_pages == nullptr)   // (a shared pool's keys: completed blocks only)
+#endif
             if (!copy(st.idx_pooled + row * g.idx_key_dim, c.dead.data() + j * z.dead, z.dead, error, S)) return false;
         }
     }
@@ -371,15 +374,31 @@ bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, co
         owned_qsa(from) != owned_qsa(to) || (from.ple_hist != nullptr) != (to.ple_hist != nullptr))
         return fail(error, "direct copy between differently carved sessions");
     auto acopy = [&](void* dst, const void* src, size_t bytes) { return copy(dst, src, bytes, error, HostSide::none, queued); };
-    if (!acopy(to.gdn_state, from.gdn_state, zf.gdn) ||
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude 12-24] a part of the layers (t_state_layers; all of them unless a stage hands over its own half)
+    const StateOrds so = state_ords(from, g);
+    if (so.part) {
+        const size_t gb = from.gdn_alloc > 0 ? zf.gdn / (size_t) from.gdn_alloc : 0;
+        if (!acopy((uint8_t*) STRATA_GDN_FLAT(to) + (size_t) so.g0 * gb, (const uint8_t*) STRATA_GDN_FLAT(from) + (size_t) so.g0 * gb,
+                   (size_t) (so.g1 - so.g0) * gb)) return false;
+        if (so.first && !acopy(to.ple_hist, from.ple_hist, from.ple_hist ? zf.ple : 0)) return false;
+    } else
+#endif
+    if (!acopy(STRATA_GDN_FLAT(to), STRATA_GDN_FLAT(from), zf.gdn) ||
         !acopy(to.ple_hist, from.ple_hist, from.ple_hist ? zf.ple : 0)) return false;
     for (size_t j = 0; j < owned_qsa(from); ++j) {
         const auto& a = owned(from, j);
         const auto& b = owned(to, j);
+#if __has_include("strata/core/geometry_selected.hpp")
+        if (so.part && ((int64_t) j < so.q0 || (int64_t) j >= so.q1)) continue;
+#endif
         if (!acopy(b.idx_tail, a.idx_tail, zf.tail) || !acopy(b.idx_dead, a.idx_dead, zf.dead) ||
             !acopy(b.idx_block_pos, a.idx_block_pos, zf.block_pos)) return false;
         if (!ids.empty()) {   // restore writes the saved `dead` row into the pooled row the next token fills
             const size_t row = ids.size() / strata::kernels::qsa_real_shapes().idx_block;
+#if __has_include("strata/core/geometry_selected.hpp")
+            if (b.kv_pages == nullptr)   // (a shared pool's keys: completed blocks only)
+#endif
             if (!acopy(b.idx_pooled + row * g.idx_key_dim, a.idx_dead, zf.dead)) return false;
         }
     }

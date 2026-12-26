@@ -16,6 +16,7 @@ child is still there.
 from __future__ import annotations
 
 from strata_control.private_files import private_mkdir as _private_mkdir
+import contextlib
 import argparse
 import errno
 import hashlib
@@ -180,12 +181,17 @@ def acquire_activity_lease(*, shared: bool) -> int:
         if not stat.S_ISREG(details.st_mode) or not _is_private(details, directory / ".activity.lock"):
             raise ProfileError("runtime activity lock must be owner-only", 5)
         if not _lock_file(descriptor, exclusive=not shared):
-            raise ProfileError("a managed runtime or calibration owns the local engine lease", 6)
+            raise ProfileError("a managed runtime, a calibration or the test start of an update owns the local engine lease", 6)
         return descriptor
     except BaseException:
         if "descriptor" in locals():
             os.close(descriptor)
         raise
+
+
+def release_activity_lease(descriptor: int) -> None:
+    _unlock_file(descriptor)
+    os.close(descriptor)
 
 
 def active_managed_instances() -> list[dict]:
@@ -515,6 +521,10 @@ def _check_start_candidate(name: str, expected_profile_revision: str | None,
     return plan, digest
 
 
+# The longest a start may wait for its model: some 190 GB from a disk that reads 120 MB/s.  A load that fails ends the wait at once.
+START_WAIT_MAX = 1800
+
+
 def start(name: str, *, wait: float = 300, shutdown_timeout: float = 30,
           expected_profile_revision: str | None = None,
           expected_source_sha256: str | None = None,
@@ -535,8 +545,8 @@ def start(name: str, *, wait: float = 300, shutdown_timeout: float = 30,
         if token is None:
             raise ProfileError("the process to follow with --die-with-pid is not running")
         die_with = (die_with_pid, token)
-    if not 0 <= wait <= 600 or not 0 <= shutdown_timeout <= 300:
-        raise ProfileError("start wait must be 0..600 and shutdown timeout 0..300 seconds")
+    if not 0 <= wait <= START_WAIT_MAX or not 0 <= shutdown_timeout <= 300:
+        raise ProfileError(f"start wait must be 0..{START_WAIT_MAX} and shutdown timeout 0..300 seconds")
     if expected_profile_revision is not None and (not isinstance(expected_profile_revision, str) or
             not re.fullmatch(r"[0-9a-f]{16}", expected_profile_revision)):
         raise ProfileError("expected profile revision must be 16 lowercase hex characters")
@@ -762,6 +772,12 @@ class Host:
         self.revision: str | None = None
         self.last_error: str | None = None
         self.running = True
+        self.closing = False                 # a stop is on: a restart under way launches nothing more
+        self.restarting = False
+        self.child_lock = threading.RLock()  # the server process: started and ended by one thread at a time
+        self.status_lock = threading.RLock()
+        self.long_lock = threading.Lock()    # one `verify` or `restart` at a time; the next waits, status and stop do not
+        self.workers: list[threading.Thread] = []
         self.state_fd: int | None = None
         self.owner_write_fd: int | None = None
         self.owner_write = None            # Windows: the server's stdin pipe, whose EOF asks it to drain and stop
@@ -839,6 +855,13 @@ class Host:
 
     def _launch(self, args: list[str], source: Path, source_bytes: bytes,
                 revision: str | None) -> None:
+        with self.child_lock:
+            if self.closing:
+                raise ProfileError("the owner is stopping", 6)
+            self._launch_locked(args, source, source_bytes, revision)
+
+    def _launch_locked(self, args: list[str], source: Path, source_bytes: bytes,
+                       revision: str | None) -> None:
         ready = self.state_path.parent / f"{self.name}-{uuid.uuid4().hex}.ready.json"
         flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
         if hasattr(os, "O_NOFOLLOW"):
@@ -931,6 +954,10 @@ class Host:
         return " | ".join(x[:200] for x in chosen) if chosen else None
 
     def _status(self) -> dict:
+        with self.status_lock:
+            return self._status_locked()
+
+    def _status_locked(self) -> dict:
         child = self.child
         base = {"ok": True, "profile": self.name, "host_pid": os.getpid(),
                 "owner_id": self.owner_id,
@@ -977,7 +1004,7 @@ class Host:
 
     def _wait_ready(self, timeout: float) -> dict:
         deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
+        while time.monotonic() < deadline and not self.closing:
             current = self._status()
             if current["state"] in ("ready", "failed"):
                 return current
@@ -988,6 +1015,10 @@ class Host:
         return {**current, "ok": False, "error": "startup_wait_expired", "exit_code": 8}
 
     def _stop_child(self) -> dict:
+        with self.child_lock:
+            return self._stop_child_locked()
+
+    def _stop_child_locked(self) -> dict:
         child = self.child
         if child is None or child.poll() is not None:
             self._close_owner_pipe()
@@ -1168,7 +1199,11 @@ class Host:
             return {"ok": False, "error": "unauthorized", "exit_code": 4}
         command = request.get("command")
         if command == "status":
-            return self._status()
+            current = self._status()
+            if self.restarting and current["state"] in ("failed", "stopped"):   # between the old server and the new one
+                current = {k: v for k, v in current.items() if k not in ("error", "exit_code", "engine_exit_code", "log_tail")}
+                current.update(ok=True, state="starting", phase="restarting")
+            return current
         if command == "verify":
             timeout, force_load = request.get("wait", 300), request.get("load", False)
             if type(timeout) not in (int, float) or not 1 <= timeout <= 600 or type(force_load) is not bool:
@@ -1219,6 +1254,7 @@ class Host:
                 return {"ok": False, "error": "owner_changed_after_stop_plan", "exit_code": 6}
             if instance is not None and self._status().get("instance_id") != instance:
                 return {"ok": False, "error": "instance_changed_after_stop_plan", "exit_code": 6}
+            self.closing = True
             result = self._stop_child()
             self.running = False
             return {**result, "profile": self.name}
@@ -1252,9 +1288,13 @@ class Host:
             if expected_instance_id is not None and (not isinstance(expected_instance_id, str) or
                                                      not re.fullmatch(r"[0-9a-f]{32}", expected_instance_id)):
                 return {"ok": False, "error": "invalid_expected_instance_id", "exit_code": 2}
-            return self._restart(startup_wait, revision, allow_source_switch,
-                                 allow_source_migration, expected_source_sha256,
-                                 expected_owner_id, expected_instance_id)
+            self.restarting = True
+            try:
+                return self._restart(startup_wait, revision, allow_source_switch,
+                                     allow_source_migration, expected_source_sha256,
+                                     expected_owner_id, expected_instance_id)
+            finally:
+                self.restarting = False
         if command == "plan_restart":
             allow_source_switch = request.get("allow_source_switch", False)
             allow_source_migration = request.get("allow_source_migration", False)
@@ -1262,6 +1302,21 @@ class Host:
                 return {"ok": False, "error": "invalid_source_change_options", "exit_code": 2}
             return self._plan_restart(allow_source_switch, allow_source_migration)
         return {"ok": False, "error": "unsupported_runtime_command", "exit_code": 2}
+
+    def _answer(self, connection, request: dict) -> None:
+        try:
+            response = self._handle(request)
+        except (OSError, ValueError):
+            response = {"ok": False, "error": "invalid_control_request", "exit_code": 2}
+        try:
+            connection.sendall((json.dumps(response, ensure_ascii=False) + "\n").encode())
+        except OSError:
+            pass
+
+    def _answer_long(self, connection, request: dict) -> None:
+        """A `verify` or a `restart`: up to 20 minutes, so it runs beside the loop that answers `status` and `stop`."""
+        with connection, self.long_lock:
+            self._answer(connection, request)
 
     def serve(self) -> int:
         activity_lease = acquire_activity_lease(shared=True)
@@ -1294,7 +1349,7 @@ class Host:
                 if self.die_with is not None and procs.start_token(self.die_with[0]) != self.die_with[1]:
                     self.running = False         # the process this instance lives for is gone: stop (drained) and leave
                     break
-                if self.probe_result is not None and "error" in self.probe_result and \
+                if not self.restarting and self.probe_result is not None and "error" in self.probe_result and \
                         self.child is not None and self.child.poll() is None:
                     self._stop_child()
                 try:
@@ -1304,7 +1359,8 @@ class Host:
                 if connection is None:
                     # A quiet timeout: the owner loops so it can still service its child.
                     continue
-                with connection:
+                with contextlib.ExitStack() as closes:
+                    closes.enter_context(connection)
                     connection.settimeout(5)
                     raw = bytearray()
                     try:
@@ -1318,16 +1374,27 @@ class Host:
                         request = json.loads(raw.split(b"\n", 1)[0])
                         if not isinstance(request, dict):
                             raise ValueError("request must be an object")
-                        response = self._handle(request)
                     except (OSError, ValueError):
-                        response = {"ok": False, "error": "invalid_control_request", "exit_code": 2}
-                    try:
-                        connection.sendall((json.dumps(response, ensure_ascii=False) + "\n").encode())
-                    except OSError:
-                        pass
+                        request = None
+                    if request is None:
+                        try:
+                            connection.sendall(b'{"ok": false, "error": "invalid_control_request", "exit_code": 2}\n')
+                        except OSError:
+                            pass
+                    elif request.get("command") in ("verify", "restart"):
+                        closes.pop_all()             # the worker closes it
+                        worker = threading.Thread(target=self._answer_long, args=(connection, request),
+                                                  name="strata-control-" + request["command"], daemon=True)
+                        self.workers = [w for w in self.workers if w.is_alive()] + [worker]
+                        worker.start()
+                    else:
+                        self._answer(connection, request)
         finally:
+            self.closing = True                      # a restart under way launches nothing after this
             if self.child is not None and self.child.poll() is None:
                 self._stop_child()
+            for worker in self.workers:              # its answer, and the private files of a restart that was cut off
+                worker.join(timeout=2)
             self._close_owner_pipe()
             listener.close()
             if WINDOWS and self.state_fd is not None:
@@ -1368,8 +1435,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--die-with-pid", type=int)
     parser.add_argument("--die-with-token")
     args = parser.parse_args(argv)
-    if not 0 <= args.shutdown_timeout <= 300 or not 1 <= args.startup_wait <= 600:
-        parser.error("shutdown timeout must be 0..300")
+    if not 0 <= args.shutdown_timeout <= 300 or not 1 <= args.startup_wait <= START_WAIT_MAX:
+        parser.error(f"shutdown timeout must be 0..300, startup wait 1..{START_WAIT_MAX}")
     if args.expected_profile_revision is not None and not re.fullmatch(r"[0-9a-f]{16}", args.expected_profile_revision):
         parser.error("expected profile revision must be 16 lowercase hex characters")
     if args.expected_source_sha256 is not None and not re.fullmatch(r"[0-9a-f]{64}", args.expected_source_sha256):

@@ -11,6 +11,7 @@
 import argparse
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -33,6 +34,27 @@ def fill(value, subst):
     return value
 
 
+def tuning_table(cfg):
+    """The configs name the hipBLASLt table of the pinned ROCm.  The engine takes a table only for the hipBLASLt it was made with, so with
+    another ROCm this names that one's table, or says that there is none (the prompt is then read more slowly)."""
+    named = Path(cfg.get("env", {}).get("STRATA_HIPBLASLT_TUNING", ""))
+    if not named.name:
+        return
+    sys.path.insert(0, str(ROOT))
+    from setup import hipblaslt_version
+    version = hipblaslt_version(cfg["lib_dirs"])
+    if version is None:
+        print("rdna3/run.py: the hipBLASLt version of this ROCm could not be read; if the engine log says that the tuning table was "
+              "rejected, prompts are read more slowly", file=sys.stderr)
+        return
+    table = named.with_name(re.sub(r"\d+(?=\.txt$)", str(version), named.name))
+    if table.is_file():
+        cfg["env"]["STRATA_HIPBLASLT_TUNING"] = str(table)
+    else:
+        print(f"rdna3/run.py: there is no tuning table for this ROCm's hipBLASLt ({version}): prompts are read more slowly than in the "
+              f"README. The numbers there are with the ROCm that ./setup.sh installs into .venv", file=sys.stderr)
+
+
 def config(setup, data, gpus=None, vision=True):
     """The filled-in server config of one setup; exits with what is missing."""
     data = Path(data).resolve()
@@ -46,6 +68,7 @@ def config(setup, data, gpus=None, vision=True):
     if not build.is_file() or json.loads(build.read_text()).get("backend") != "hip":
         sys.exit("no HIP engine: run ./setup.sh --build first (rdna3/README.md, step 3)")
     cfg["lib_dirs"] = json.loads(build.read_text()).get("lib_dirs", [])
+    tuning_table(cfg)
     if not vision:
         cfg.pop("vision", None)
         cfg["args"] = [a for a in cfg["args"] if a != "--vision"]
@@ -57,9 +80,9 @@ def config(setup, data, gpus=None, vision=True):
         need |= {"vision encoder": Path(cfg["vision"]["exe"]), "mmproj": Path(cfg["vision"]["mmproj"])}
     missing = [f"{what}: {path}" for what, path in need.items() if not path.is_file()]
     if missing:
-        sys.exit("missing (rdna3/README.md, step 4):\n  " + "\n  ".join(missing))
+        sys.exit("missing (rdna3/README.md, step 3):\n  " + "\n  ".join(missing))
     if not (pack / "experts.bin").is_file():
-        # the measured setups read the experts from one prepacked file (rdna3/README.md, step 5)
+        # the measured setups read the experts from one prepacked file (rdna3/README.md, step 4)
         sys.exit(f"{pack / 'experts.bin'} is missing; write it once with\n"
                  f"  STRATA_GGUF_PY={ROOT / 'third_party/llama.cpp/gguf-py'} .venv/bin/python tools/iq_pack.py "
                  f"--gguf {shard} --out {pack}" + (" --compat-bf16" if "unsloth" in pack.name else "") + " --experts-bin")
@@ -75,6 +98,8 @@ def main():
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--no-vision", action="store_true", help="no image encoder (saves its RAM and start time)")
     ap.add_argument("--log", help="engine log file")
+    ap.add_argument("--debug", nargs="?", const="1", choices=["0", "1", "2"], metavar="LEVEL",
+                    help="write a report file to attach to a bug report (docs/TROUBLESHOOTING.md); 2 is slower")
     ap.add_argument("--print-config", action="store_true")
     a = ap.parse_args()
     cfg = config(a.setup, a.data, a.gpus, not a.no_vision)
@@ -88,7 +113,7 @@ def main():
     path.write_text(json.dumps(cfg, indent=1) + "\n")
     os.chdir(ROOT)
     argv = [sys.executable, str(ROOT / "serve" / "server.py"), "--engine", "strata", "--config", str(path),
-            "--host", a.host, "--port", str(a.port)]
+            "--host", a.host, "--port", str(a.port)] + ([f"--debug={a.debug}"] if a.debug is not None else [])
     os.execv(sys.executable, argv)
 
 

@@ -144,11 +144,11 @@ class Computer:
     def new_card_note(self) -> tuple[str, str] | None:
         """(what, what to do) when a usable card is an Intel Arc B-series (Battlemage): allowed, but new to Strata and untested by the maintainers."""
         import re
-        from strata_control import gpu_fit
+        from strata_control import gpu_fit, release_source
         for c in gpu_fit.usable_cards(gpu_fit.for_vendor(self.gpus, self.engine_vendor)[0])[0]:
             if c.get("vendor") == "intel" and re.search(r"Arc (?:Pro )?B\d", str(c.get("name", ""))):
                 return (f"The {str(c['name']).replace('Intel ', '')} is a B-series Arc card. It is new to Strata and we have not tested it ourselves, so pictures or long answers may fail on it.",
-                        "If something fails, start again with --vision off to turn pictures off, and tell us at https://github.com/Niko1221/Strata/issues (say it is a B-series card and attach the engine log).")
+                        "If something fails, start again with --vision off to turn pictures off, and tell us at " + release_source.ISSUES + " (say it is a B-series card and attach the engine log).")
         return None
 
     @property
@@ -302,7 +302,7 @@ class Catalog:
         return None
 
     def engine_vendor(self, hw: dict | None = None) -> str | None:
-        """The make of card the engine drives: the installed engine's; with none installed, the engine setup would fetch (NVIDIA first when the
+        """The make of card the engine drives: the installed engine's; with none installed, the one setup would use (AMD first when the
         computer has several makes)."""
         from strata_control import gpu_fit
         hw = hw if hw is not None else self.hardware()
@@ -394,7 +394,11 @@ class Catalog:
                 return int(mac.recommend_context(float(hw["ram_gb"])))
         usable = [g for g in hw.get("gpus") or [] if g.get("usable", True)]
         vram = max((float(g.get("vram_gb") or 0) for g in usable), default=12.0)
-        rec = 32768 if vram < 14 else 65536 if vram < 20 else 131072
+        from strata_control import gpu_fit
+        rec = gpu_fit.context_for(gpu_fit.context_card_gb(usable) or vram)
+        own = (getattr(self.strata.setup_module(), "OWN_PATH_FAMILIES", None) or {}).get(family)
+        if own:
+            rec = self.strata.setup_module().own_path_context(own, vram)
         if usable and all(g.get("vendor") == "intel" for g in usable):
             rec = 8192 if vram < 10 else 16384 if vram < 20 else 32768       # an Arc keeps the session and the experts in the same memory
         mod = self.strata.setup_module()

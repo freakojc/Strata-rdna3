@@ -19,6 +19,7 @@
 //     block per token, `top_k` block-argmax rounds, each over the logits after the previous pick;
 //   - `sampler_kernel` (`STRATA_OLD_SAMPLER=1`), the kernel of engine 0.1.20, kept as the reference.
 // The two new ones share `sampled_tail_warp` (top_p / min_p / temperature / draw on one warp).
+#include "strata/kernels/launch_fail.hpp"
 #include "strata/kernels/sampler.hpp"
 #include "strata/core/coupled_draft.hpp"
 #include "strata/core/spec_prob.hpp"
@@ -1187,6 +1188,14 @@ int2* split_scratch(void* stream, size_t entries) {
 
 }  // namespace
 
+#if __has_include("strata/core/geometry_selected.hpp")
+bool sampler_reserve(int rows, int n_vocab, void* stream) {
+    const int n_blocks = (n_vocab + kSplitBlockSpan - 1) / kSplitBlockSpan;
+    if (rows < 1 || rows > kSplitMaxRows || n_blocks < 1 || n_blocks > kSplitMaxBlocks || sampled_path() != SampledPath::Split) return true;   // never used
+    return split_scratch(stream, (size_t) rows * n_blocks * kSelMax) != nullptr;
+}
+#endif
+
 bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* out, void* stream) {
 #if defined(__HIPCC__)
     (void) logits; (void) n_tokens; (void) n_vocab; (void) out; (void) stream;
@@ -1229,8 +1238,7 @@ bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* 
     cfg.gridDim = dim3(kAmCtas, (unsigned) n_tokens, 1);
     const cudaError_t e = cudaLaunchKernelEx(&cfg, sampler_greedy_cluster_kernel, logits, n_vocab, out);
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "sample_tokens cluster launch: %s\n", cudaGetErrorString(e));
-        std::exit(1);
+        strata::kernels::launch_failed("sample_tokens cluster launch: %s\n", cudaGetErrorString(e));
     }
     return true;
 #endif
@@ -1242,9 +1250,8 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
     p.gumbel = p_in.gumbel || gumbel_env();            // the target's pick; greedy rows never read it
     if (n_tokens <= 0 || n_vocab <= 0) return;
     if (p.penalty_last_n > 0 && (history == nullptr || history_len <= 0)) {
-        std::fprintf(stderr, "sample_tokens: penalty_last_n %d needs a history (got %p, len %d)\n",
+        strata::kernels::launch_failed("sample_tokens: penalty_last_n %d needs a history (got %p, len %d)\n",
                      p.penalty_last_n, (const void*) history, history_len);
-        std::exit(1);
     }
     const unsigned shmem = (history != nullptr && history_len > 0 && p.penalty_last_n > 0)
                                ? (unsigned) ((n_vocab + 31) / 32) * sizeof(unsigned)   // the penalty bitmap
@@ -1291,8 +1298,7 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "sample_tokens launch: %s\n", cudaGetErrorString(e));
-        std::exit(1);
+        strata::kernels::launch_failed("sample_tokens launch: %s\n", cudaGetErrorString(e));
     }
     if (stream == nullptr) cudaDeviceSynchronize();
 }
@@ -1303,8 +1309,7 @@ int coupled_kpart(int nv) { return nv < kSelMax ? nv : kSelMax; }
 void coupled_check(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "%s launch: %s\n", what, cudaGetErrorString(e));
-        std::exit(1);
+        strata::kernels::launch_failed("%s launch: %s\n", what, cudaGetErrorString(e));
     }
 }
 }  // namespace
@@ -1327,8 +1332,7 @@ void coupled_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const
     const cudaStream_t s = (cudaStream_t) stream;
     const int n_blocks = coupled_blocks(nv), kpart = coupled_kpart(nv);
     if (nv <= 0 || n_blocks > kSplitMaxBlocks || scratch == nullptr) {
-        std::fprintf(stderr, "coupled_draft_sample: %d logits need scratch and at most %d blocks\n", nv, kSplitMaxBlocks);
-        std::exit(1);
+        strata::kernels::launch_failed("coupled_draft_sample: %d logits need scratch and at most %d blocks\n", nv, kSplitMaxBlocks);
     }
     coupled_penalize_kernel<<<1, 1024, (unsigned) ((nv + 31) / 32) * sizeof(unsigned), s>>>(logits, nv, id_to_sub,
                                                                                            id_vocab, params, ring, cap, j);
@@ -1343,6 +1347,157 @@ void coupled_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const
     coupled_check("coupled_draft merge");
 }
 
+
+#if __has_include("strata/core/geometry_selected.hpp")
+namespace {
+constexpr int kRowsPerMerge = 16;
+struct RowParams { SamplerParams p[kRowsPerMerge]; const int* hist[kRowsPerMerge]; int h[kRowsPerMerge]; };   // by value: the launch keeps its own copy
+}  // namespace
+
+/// `sampler_split_part_kernel` with each row's own chain and penalty history (null: none)
+__global__ void __launch_bounds__(kSplitWarps * 32)
+sampler_split_part_rows_kernel(const float* __restrict__ logits, int n_vocab, const RowParams rp, int k, int n_blocks,
+                               int2* __restrict__ cand) {
+    const int t = blockIdx.y;
+    const SamplerParams p = rp.p[t];
+    const int history_len = rp.h[t];
+    const float* l = logits + (size_t) t * n_vocab;
+    const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
+    const int blo = (int) blockIdx.x * kSplitBlockSpan;
+
+    const int* hrow = rp.hist[t];
+    int hlen = 0;
+    if (hrow) {
+        hlen = p.penalty_last_n < history_len ? p.penalty_last_n : history_len;
+        if (hlen < 0) hlen = 0;
+        hrow += history_len - hlen;          // the window is the TAIL
+    }
+    // The membership bitmap of THIS BLOCK'S 4,096 logits (512 bytes, not the vocabulary's 31 KB): the same test,
+    // and a hit pays the same exact count over the whole window.
+    __shared__ unsigned int bits[kSplitBlockSpan / 32];
+    const bool use_bits = hrow != nullptr && hlen > 0;
+    if (use_bits) {
+        for (int w = threadIdx.x; w < kSplitBlockSpan / 32; w += blockDim.x) bits[w] = 0u;
+        __syncthreads();
+        for (int i = threadIdx.x; i < hlen; i += blockDim.x) {
+            const int h = hrow[i];
+            if (h >= 0 && h < n_vocab && h >= blo && h - blo < kSplitBlockSpan)
+                atomicOr(&bits[(h - blo) >> 5], 1u << ((h - blo) & 31));
+        }
+        __syncthreads();
+    }
+
+    // This warp's logits, penalised: `apply_penalties` with a zero count returns the logit unchanged, so only the
+    // bitmap's hits go through it.  Past the vocabulary: -inf, which no round picks.
+    const int lo = blo + warp * kSplitWarpSpan;
+    float s[kSplitPerLane];
+#pragma unroll
+    for (int j = 0; j < kSplitPerLane; ++j) {
+        const int v = lo + 32 * j + lane;
+        s[j] = v < n_vocab ? (p.logit_bias ? l[v] + p.logit_bias[v] : l[v]) : __int_as_float(0xff800000);
+    }
+    if (use_bits) {
+#pragma unroll
+        for (int j = 0; j < kSplitPerLane; ++j) {
+            const int v = lo + 32 * j + lane, b = v - blo;
+            if (v < n_vocab && (bits[b >> 5] & (1u << (b & 31))))
+                s[j] = apply_penalties(s[j], history_count(hrow, hlen, v), p);
+        }
+    }
+
+    __shared__ int2 wl[kSplitWarps][kSelMax];
+    float prev_v = __int_as_float(0x7f800000);   // +inf and id -1: round 0 takes every logit
+    int prev_i = -1;
+    int i = 0;
+    for (; i < k; ++i) {
+        // two chains (even and odd j), each walked in ascending id with a strict `>`, so each keeps its first in
+        // the order; `take_first` then orders the two
+        float b0 = __int_as_float(0xff800000), b1 = __int_as_float(0xff800000);
+        int i0 = n_vocab, i1 = n_vocab;
+#pragma unroll
+        for (int j = 0; j < kSplitPerLane; j += 2) {
+            const int v0 = lo + 32 * j + lane, v1 = v0 + 32;
+            const float x0 = s[j], x1 = s[j + 1];
+            if ((x0 < prev_v || (x0 == prev_v && v0 > prev_i)) && x0 > b0) { b0 = x0; i0 = v0; }
+            if ((x1 < prev_v || (x1 == prev_v && v1 > prev_i)) && x1 > b1) { b1 = x1; i1 = v1; }
+        }
+        take_first(b0, i0, b1, i1);
+        warp_first(b0, i0);
+        if (i0 >= n_vocab) break;                // the same in every lane: nothing left in these 1,024 logits
+        if (lane == 0) wl[warp][i] = make_int2(i0, __float_as_int(b0));
+        prev_v = b0;
+        prev_i = i0;
+    }
+    for (int r = i + lane; r < k; r += 32) wl[warp][r] = make_int2(n_vocab, (int) 0xff800000u);   // sentinels
+    __syncthreads();
+    if (warp == 0) {
+        int2* dst = cand + ((size_t) t * n_blocks + blockIdx.x) * k;
+        warp_merge_lists(&wl[0][0], kSplitWarps, kSelMax, k, n_vocab, [&](int r, float v, int id) {
+            if (lane == 0) dst[r] = make_int2(id, __float_as_int(v));
+        });
+    }
+}
+
+/// `sampler_split_merge_kernel` with each row's own chain (its counter is the row's: the tail's row index is 0)
+__global__ void __launch_bounds__(32)
+sampler_split_merge_rows_kernel(const int2* __restrict__ cand, int n_blocks, int n_vocab, const RowParams rp, int k,
+                                int* __restrict__ out) {
+    const int t = blockIdx.x;
+    const int lane = (int) threadIdx.x;
+    const SamplerParams p = rp.p[t];
+    __shared__ int2 lists[kSplitMaxBlocks * kSelMax];
+    __shared__ int sel_ids[kSelMax];
+    __shared__ float sel_logit[kSelMax];
+    __shared__ double ex[kSelMax];
+    const int2* src = cand + (size_t) t * n_blocks * k;
+    for (int e = lane; e < n_blocks * k; e += 32) lists[e] = src[e];
+    __syncwarp();
+    warp_merge_lists(lists, n_blocks, k, k, n_vocab, [&](int i, float v, int id) {
+        if (lane == 0) { sel_ids[i] = id < n_vocab ? id : 0; sel_logit[i] = v; }
+    });
+    __syncwarp();
+    sampled_tail_warp(sel_ids, sel_logit, k, p, 0, out + t, ex);
+}
+
+bool sample_tokens_rows(const float* logits, int n_tokens, int n_vocab, const SamplerParams* p, const int* const* hist, const int* hist_len,
+                        int* out, void* stream) {
+    const auto no = [](const char* why) {   // said once: every window goes row by row then
+        static bool said = false;
+        if (!said) std::fprintf(stderr, "strata batch sampling: row by row: %s\n", why);
+        said = true;
+        return false;
+    };
+    if (n_tokens <= 0 || n_vocab <= 0 || n_tokens > kSplitMaxRows) return no("the rows or the vocabulary");
+    if (sampled_path() != SampledPath::Split) return no("another sampler is asked for");
+    if (stream_capturing(stream)) return no("the stream counts as being captured");
+    const int k = sampled_k(p[0].top_k, n_vocab);
+    for (int t = 0; t < n_tokens; ++t)
+        if (p[t].greedy || p[t].temperature <= 0.0f || sampled_k(p[t].top_k, n_vocab) != k) return no("rows of different chains");
+    const int n_blocks = (n_vocab + kSplitBlockSpan - 1) / kSplitBlockSpan;
+    if (n_blocks > kSplitMaxBlocks) return no("the vocabulary is too wide");
+    int2* scratch = split_scratch(stream, (size_t) (n_tokens > 16 ? n_tokens : 16) * n_blocks * kSelMax);
+    if (scratch == nullptr) return no("no VRAM for the lists");
+    for (int t = 0; t < n_tokens; t += kRowsPerMerge) {
+        const int n = n_tokens - t < kRowsPerMerge ? n_tokens - t : kRowsPerMerge;
+        RowParams rp{};
+        for (int i = 0; i < n; ++i) {
+            rp.p[i] = p[t + i];
+            rp.p[i].gumbel = p[t + i].gumbel || gumbel_env();
+            rp.h[i] = hist[t + i] != nullptr ? hist_len[t + i] : 0;
+            rp.hist[i] = rp.h[i] > 0 ? hist[t + i] : nullptr;
+        }
+        int2* lists = scratch + (size_t) t * n_blocks * k;
+        sampler_split_part_rows_kernel<<<dim3((unsigned) n_blocks, (unsigned) n), kSplitWarps * 32, 0, (cudaStream_t) stream>>>(
+            logits + (size_t) t * n_vocab, n_vocab, rp, k, n_blocks, lists);
+        sampler_split_merge_rows_kernel<<<(unsigned) n, 32, 0, (cudaStream_t) stream>>>(lists, n_blocks, n_vocab, rp, k, out + t);
+    }
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        strata::kernels::launch_failed("sample_tokens_rows launch: %s\n", cudaGetErrorString(e));
+    }
+    return true;
+}
+#endif
 
 bool sample_tokens_spec(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
                         const SamplerParams& p, const int32_t* dtok, const int32_t* qbuf, int n_q, int* out,
@@ -1362,8 +1517,7 @@ bool sample_tokens_spec(const float* logits, int n_tokens, int n_vocab, const in
                                                                                     n_tokens, dtok, qbuf, n_q, out);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "sample_tokens_spec launch: %s\n", cudaGetErrorString(e));
-        std::exit(1);
+        strata::kernels::launch_failed("sample_tokens_spec launch: %s\n", cudaGetErrorString(e));
     }
     if (stream == nullptr) cudaDeviceSynchronize();
     return true;
@@ -1375,8 +1529,7 @@ void spec_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const in
     const cudaStream_t s = (cudaStream_t) stream;
     const int n_blocks = coupled_blocks(nv), kpart = coupled_kpart(nv);
     if (nv <= 0 || n_blocks > kSplitMaxBlocks || scratch == nullptr) {
-        std::fprintf(stderr, "spec_draft_sample: %d logits need scratch and at most %d blocks\n", nv, kSplitMaxBlocks);
-        std::exit(1);
+        strata::kernels::launch_failed("spec_draft_sample: %d logits need scratch and at most %d blocks\n", nv, kSplitMaxBlocks);
     }
     coupled_penalize_kernel<<<1, 1024, (unsigned) ((nv + 31) / 32) * sizeof(unsigned), s>>>(logits, nv, id_to_sub,
                                                                                            id_vocab, params, ring, cap, j);

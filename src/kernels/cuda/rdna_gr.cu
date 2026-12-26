@@ -4,11 +4,13 @@
 //         group 0, writes the slice's sum of squares;  w_down . xn = sum_c rs[c] * partial[c]  (rs is per stream).
 //   up:   every block folds the 8 partials into lo (and block 0 into inject_out / rs) in its prologue, then four lanes
 //         per w_up row, two xor steps per token.  No counters, no inter-block order: safe on any stream.
+#include "strata/kernels/launch_fail.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/kacq.cuh"   // [claude] q4aql: STRATA_KACQ (in-kernel acquire, selected geometries)
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
+#include "strata/kernels/dp4a.hpp"   // strata_spin_pause
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cstdio>
@@ -55,6 +57,73 @@ struct RdnaGr { FusedGrArgs a[kFusedGrMaxT]; float* part; float* ss; unsigned* b
 // argument block; T <= kFusedGrMaxT keep RdnaGr (the same type, so their code objects are unchanged)
 constexpr int kGrWideT = 16;
 struct RdnaGrWide { FusedGrArgs a[kGrWideT]; float* part; float* ss; unsigned* bar = nullptr; };
+struct RdnaGrOnce { FusedGrArgs a[kGrWideT]; float* fold; unsigned* bar; int n; };   // rdna_gr_once.cuh
+// [claude 12-24] gr_receive_attach: bo_prev holds this card's half of the sum, `in` the peer's (rows of N), once its flag is up
+struct GrNoRecv { static constexpr bool on = false; };
+struct GrRecv { static constexpr bool on = true; const float* in; const uint32_t* flag; const uint32_t* epoch_d; uint32_t k; int rank; bool vram; };
+thread_local GrRecv t_recv{};
+thread_local float* t_recv_mine = nullptr;      // set: a receive is attached
+thread_local long long t_recv_n = 0;
+#if defined(STRATA_GR2_TRACE)   // harness only (mxr.cpp): the peer's half "arrives" at a time set by the kernel before; stamp 7 = seen
+__device__ unsigned long long g_gr2_tr[256 * 8], g_gr2_go;
+#endif
+/// Is the peer's half there?  One group looks at the flag: it lives in uncached memory, and 160 groups reading it held up everything behind it
+/// (harness mxr: 2 us a mixer; every wave looking between its loads: 22 us).  Group 0 passes it on through `relay`, a word in the L2 (its own word of the
+/// device's barrier block), and clears it again behind the kernel's last barrier (gr_recv_done).
+__device__ __forceinline__ bool gr_recv_flag(const GrRecv& r) {
+#if defined(STRATA_GR2_TRACE)
+    { const uint32_t f = __hip_atomic_load(r.flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM); asm volatile("" :: "v"(f)); }
+    return wall_clock64() >= *(volatile unsigned long long*) &g_gr2_go;
+#elif defined(__HIP_PLATFORM_AMD__)
+    if (r.vram) return __hip_atomic_load(r.flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) >= *r.epoch_d + r.k;
+    return *(const volatile uint32_t*) r.flag >= *r.epoch_d + r.k;
+#else
+    return *(const volatile uint32_t*) r.flag >= *r.epoch_d + r.k;
+#endif
+}
+/// This wave's look at the relay, no wait.
+__device__ __forceinline__ bool gr_recv_here(const unsigned* relay) {
+    int y = 0;
+    if ((threadIdx.x & 31) == 0) y = __hip_atomic_load(relay, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != 0;
+    return __builtin_amdgcn_readfirstlane(y) != 0;
+}
+/// The group's one look at the flag itself (`w`: a word of its LDS nobody uses yet): there already is the common case, and costs no relay.
+__device__ __forceinline__ bool gr_recv_look(const GrRecv& r, uint32_t* w) {
+    if (threadIdx.x == 0) *(volatile uint32_t*) w = gr_recv_flag(r) ? 1u : 0u;
+    __syncthreads();
+    const bool y = *(volatile uint32_t*) w != 0;
+    __syncthreads();
+    return y;
+}
+/// `here`: gr_recv_look's answer.
+__device__ __forceinline__ void gr_recv_wait(const GrRecv& r, unsigned* relay, bool here) {
+    if (threadIdx.x < 32 && (!here || blockIdx.x == 0)) {   // wave 0 as a whole: no loop that only one lane is in (it can hang on gfx11)
+#if defined(GO_NORELAY)
+        while (!__builtin_amdgcn_readfirstlane((int) gr_recv_flag(r))) strata_spin_pause();
+#else
+        if (blockIdx.x == 0) {
+            while (!__builtin_amdgcn_readfirstlane((int) gr_recv_flag(r))) strata_spin_pause();
+            __hip_atomic_store(relay, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        } else
+            while (!__builtin_amdgcn_readfirstlane((int) __hip_atomic_load(relay, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT))) strata_spin_pause();
+#endif
+#if defined(STRATA_GR2_TRACE)
+        if (threadIdx.x == 0) g_gr2_tr[blockIdx.x * 8 + 7] = wall_clock64();
+#endif
+    }
+    __syncthreads();
+    __threadfence_system();   // every wave's acquire (else stale lines of the reused inbox)
+}
+/// Behind the last barrier: every group is past the wait.
+__device__ __forceinline__ void gr_recv_done(unsigned* relay) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) __hip_atomic_store(relay, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+}
+__device__ __forceinline__ float gr_recv_add(float mine, float peer, int rank) { return rank == 0 ? mine + peer : peer + mine; }
+__device__ __forceinline__ float4 gr_recv_add(const float4 a, const float4 b, int rank) {
+    return make_float4(gr_recv_add(a.x, b.x, rank), gr_recv_add(a.y, b.y, rank), gr_recv_add(a.z, b.z, rank), gr_recv_add(a.w, b.w, rank));
+}
+float* g_gr_fold[64] = {};
+float* g_gr_fold32[64] = {};   // rdna_gr_once32.cuh
 template <int T> using GrArgT = typename std::conditional<(T > kFusedGrMaxT), RdnaGrWide, RdnaGr>::type;
 #endif
 
@@ -314,6 +383,21 @@ __device__ __forceinline__ void quant4(float4 x, uint32_t* q, float* d, bool fir
 __device__ __forceinline__ int dot8i(uint2 w, uint2 a) {
     return __builtin_amdgcn_sudot4(true, (int) w.y, true, (int) a.y, __builtin_amdgcn_sudot4(true, (int) w.x, true, (int) a.x, 0, false), false);
 }
+// [claude 12-24] the int8 dots' order (every row count, so batched == alone): the 32 products under one scale pair are summed as integers,
+// a group's value is gr_leaf, the groups are summed in the plain binary tree (g with g ^ 1, ^ 2, ^ 4, ...).  Fewer roundings than the
+// 8-value chains before it, and the order rdna_gr_once reaches on the matrix cores with every weight read once.
+__device__ __forceinline__ int dot8i(uint2 w, uint2 a, int acc) {
+    return __builtin_amdgcn_sudot4(true, (int) w.y, true, (int) a.y, __builtin_amdgcn_sudot4(true, (int) w.x, true, (int) a.x, acc, false), false);
+}
+__device__ __forceinline__ float gr_leaf(float scale, int sum) { return fmaf(scale, (float) sum, 0.0f); }   // + 0.0f: never contracted into the tree's adds
+// The forms without fused2's ticket barrier (a card without room for its grid, GR_ROOM) take that order too, or a window of one row count
+// would round differently from the same row alone.  Only the geometry build has fused2; the other keeps its 8-value chains.
+#if __has_include("strata/core/geometry_selected.hpp")
+constexpr bool GR_LEAF_ORDER = true;
+static_assert(HQ == 4 && H == 1024 && UQ == 8, "gr_leaf: a lane is one 32-value group of the slice, two of an up row");
+#else
+constexpr bool GR_LEAF_ORDER = false;
+#endif
 
 // STRATA_GR_INJ_UP=1 (!INJ): the inject rows' slice dots in their own blocks (row group LR / 16, one per slice) with
 // no LDS - wave w takes (row, token) items w, w + 8, ...; each is the INJ kernel's lane chunks and dot8 order over
@@ -358,6 +442,7 @@ __device__ __forceinline__ void down_a8_body(const RdnaGr& m, const int bx, cons
     __shared__ __align__(16) uint32_t xq[T][H / 4];       // int8 rows
     __shared__ float xd[T][H / 32];
     __shared__ float sq[WV][T];
+    constexpr bool LEAF = GR_LEAF_ORDER && !INJ;
     const int t = threadIdx.x, lane = t & 31, wv = t >> 5;
     const int rg = bx, slice = by, c = slice >> 1, h = slice & 1;
     if constexpr (!INJ) {
@@ -381,7 +466,7 @@ __device__ __forceinline__ void down_a8_body(const RdnaGr& m, const int bx, cons
             const uint2* w2 = reinterpret_cast<const uint2*>(qd + (size_t) row * D + c * N + h * H);
             const uint16_t* s2 = sd + (size_t) row * (D / 32) + (c * N + h * H) / 32;
 #pragma unroll
-            for (int q = 0; q < HQ; ++q) { wq[r][q] = ntload2(w2 + lane + 32 * q); wd[r][q] = h2f(s2[(lane + 32 * q) >> 2]); }
+            for (int q = 0; q < HQ; ++q) { const int ch = LEAF ? 4 * lane + q : lane + 32 * q; wq[r][q] = ntload2(w2 + ch); wd[r][q] = h2f(s2[ch >> 2]); }
         } else {
             const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_inject + (size_t) (row - LR) * D + c * N + h * H);
 #pragma unroll
@@ -432,16 +517,18 @@ __device__ __forceinline__ void down_a8_body(const RdnaGr& m, const int bx, cons
 #pragma unroll 1
     for (int k = 0; k < T; ++k) {
         float acc[RW];
+        int isum[RW];   // LEAF: the lane's group of 32 products
 #pragma unroll
-        for (int r = 0; r < RW; ++r) acc[r] = 0.0f;
+        for (int r = 0; r < RW; ++r) { acc[r] = 0.0f; isum[r] = 0; }
 #pragma unroll
         for (int q = 0; q < HQ; ++q) {
-            const int ch = lane + 32 * q;                  // chunk of 8 values
+            const int ch = LEAF ? 4 * lane + q : lane + 32 * q;   // chunk of 8 values
             const uint2 av = *reinterpret_cast<const uint2*>(&xq[k][ch * 2]);
             const float ad = xd[k][ch >> 2];
 #pragma unroll
             for (int r = 0; r < RW; ++r) {
-                if (!inj[r]) acc[r] = fmaf(wd[r][q] * ad, (float) dot8i(wq[r][q], av), acc[r]);
+                if (LEAF) isum[r] = dot8i(wq[r][q], av, isum[r]);
+                else if (!inj[r]) acc[r] = fmaf(wd[r][q] * ad, (float) dot8i(wq[r][q], av), acc[r]);
                 else if (INJ && any_inj) {
                     if constexpr (INJ) {
                     const float4 x0 = *reinterpret_cast<const float4*>(&xs[k][ch * 8]);
@@ -454,7 +541,7 @@ __device__ __forceinline__ void down_a8_body(const RdnaGr& m, const int bx, cons
 #pragma unroll
         for (int r = 0; r < RW; ++r) {
             const int row = (rg * WV + wv) * RW + r;
-            const float v = wsum(acc[r]);
+            const float v = wsum(LEAF ? gr_leaf(wd[r][0] * xd[k][lane], isum[r]) : acc[r]);
             if (act[r] && lane == 0) m.part[((size_t) k * 2 * HC + slice) * PR + row] = v;
         }
     }
@@ -470,6 +557,7 @@ __device__ __forceinline__ void down_a8_body_lds(const RdnaGr& m, const int bx, 
     __shared__ __align__(16) uint32_t xq[T][H / 4];       // int8 rows
     __shared__ float xd[T][H / 32];
     __shared__ float sq[WV][T];
+    constexpr bool LEAF = GR_LEAF_ORDER && !INJ;
     const int t = threadIdx.x, lane = t & 31, wv = t >> 5;
     const int rg = bx, slice = by, c = slice >> 1, h = slice & 1;
     if constexpr (!INJ) {
@@ -493,7 +581,7 @@ __device__ __forceinline__ void down_a8_body_lds(const RdnaGr& m, const int bx, 
             const uint2* w2 = reinterpret_cast<const uint2*>(qd + (size_t) row * D + c * N + h * H);
             const uint16_t* s2 = sd + (size_t) row * (D / 32) + (c * N + h * H) / 32;
 #pragma unroll
-            for (int q = 0; q < HQ; ++q) { wq[r][q] = ntload2(w2 + lane + 32 * q); wd[r][q] = h2f(s2[(lane + 32 * q) >> 2]); }
+            for (int q = 0; q < HQ; ++q) { const int ch = LEAF ? 4 * lane + q : lane + 32 * q; wq[r][q] = ntload2(w2 + ch); wd[r][q] = h2f(s2[ch >> 2]); }
         } else {
             const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_inject + (size_t) (row - LR) * D + c * N + h * H);
 #pragma unroll
@@ -548,16 +636,18 @@ __device__ __forceinline__ void down_a8_body_lds(const RdnaGr& m, const int bx, 
 #pragma unroll 1
     for (int k = 0; k < T; ++k) {
         float acc[RW];
+        int isum[RW];   // LEAF: the lane's group of 32 products
 #pragma unroll
-        for (int r = 0; r < RW; ++r) acc[r] = 0.0f;
+        for (int r = 0; r < RW; ++r) { acc[r] = 0.0f; isum[r] = 0; }
 #pragma unroll
         for (int q = 0; q < HQ; ++q) {
-            const int ch = lane + 32 * q;                  // chunk of 8 values
+            const int ch = LEAF ? 4 * lane + q : lane + 32 * q;   // chunk of 8 values
             const uint2 av = *reinterpret_cast<const uint2*>(&xq[k][ch * 2]);
             const float ad = xd[k][ch >> 2];
 #pragma unroll
             for (int r = 0; r < RW; ++r) {
-                if (!inj[r]) acc[r] = fmaf(wd[r][q] * ad, (float) dot8i(wq[r][q], av), acc[r]);
+                if (LEAF) isum[r] = dot8i(wq[r][q], av, isum[r]);
+                else if (!inj[r]) acc[r] = fmaf(wd[r][q] * ad, (float) dot8i(wq[r][q], av), acc[r]);
                 else if (INJ && any_inj) {
                     if constexpr (INJ) {
                     const float4 x0 = *reinterpret_cast<const float4*>(&xs[k][ch * 8]);
@@ -570,7 +660,7 @@ __device__ __forceinline__ void down_a8_body_lds(const RdnaGr& m, const int bx, 
 #pragma unroll
         for (int r = 0; r < RW; ++r) {
             const int row = (rg * WV + wv) * RW + r;
-            const float v = wsum(acc[r]);
+            const float v = wsum(LEAF ? gr_leaf(wd[r][0] * xd[k][lane], isum[r]) : acc[r]);
             if (act[r] && lane == 0) m.part[((size_t) k * 2 * HC + slice) * PR + row] = v;
         }
     }
@@ -634,6 +724,7 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
     __shared__ __align__(16) float lo[T][LR];
     __shared__ float rs[T][HC];
     __shared__ float g[T][HC][UC];
+    constexpr bool LEAF = GR_LEAF_ORDER && Q8 && A8;
     const int t = threadIdx.x;
     // four lanes per row: quarter q reads uint4 q, q+4, ..., q+4(UQ-1) (UQ of the row's LR / 8: 10 of 40) - issued first, so the DRAM
     // latency overlaps the partial folding below
@@ -647,7 +738,7 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
         const uint16_t* su = reinterpret_cast<const uint16_t*>(reinterpret_cast<const uint8_t*>(qu) + r8_soff((size_t) D * LR));
         const uint2* w2 = reinterpret_cast<const uint2*>(qu + (size_t) i * LR);
 #pragma unroll
-        for (int u = 0; u < UQ; ++u) { w8[u] = ntload2(w2 + q + 4 * u); d8[u] = h2f(su[(size_t) i * (LR / 32) + ((q + 4 * u) >> 2)]); }
+        for (int u = 0; u < UQ; ++u) { const int ch = LEAF ? UQ * q + u : q + 4 * u; w8[u] = ntload2(w2 + ch); d8[u] = h2f(su[(size_t) i * (LR / 32) + (ch >> 2)]); }
     } else {
         const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * LR);
 #pragma unroll
@@ -690,13 +781,16 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
 #pragma unroll
     for (int k = 0; k < T; ++k) {
         float a = 0.0f;
+        int isum[2] = {0, 0};   // LEAF: the groups 2 q and 2 q + 1
 #pragma unroll
         for (int u = 0; u < UQ; ++u) {
-            const int j = (q + 4 * u) * 8;
-            if constexpr (A8) a = fmaf(d8[u] * lod[k][j >> 5], (float) dot8i(w8[u], *reinterpret_cast<const uint2*>(&loq[k][j >> 2])), a);
+            const int j = (LEAF ? UQ * q + u : q + 4 * u) * 8;
+            if constexpr (LEAF) isum[u >> 2] = dot8i(w8[u], *reinterpret_cast<const uint2*>(&loq[k][j >> 2]), isum[u >> 2]);
+            else if constexpr (A8) a = fmaf(d8[u] * lod[k][j >> 5], (float) dot8i(w8[u], *reinterpret_cast<const uint2*>(&loq[k][j >> 2])), a);
             else if constexpr (Q8) a = dot8q(w8[u], d8[u], *reinterpret_cast<const float4*>(&lo[k][j]), *reinterpret_cast<const float4*>(&lo[k][j + 4]), a);
             else a = dot8(w[u], *reinterpret_cast<const float4*>(&lo[k][j]), *reinterpret_cast<const float4*>(&lo[k][j + 4]), a);
         }
+        if constexpr (LEAF) a = gr_leaf(d8[0] * lod[k][2 * q], isum[0]) + gr_leaf(d8[4] * lod[k][2 * q + 1], isum[1]);
         a += __shfl_xor(a, 1);
         a += __shfl_xor(a, 2);
         acc[k] = a;
@@ -736,6 +830,7 @@ __device__ __forceinline__ void up_body_lds(const RdnaGr& m, const int bx) {
     __shared__ float rs[T][HC];
     __shared__ float injv[T][HC];
     __shared__ float g[T][HC][UC];
+    constexpr bool LEAF = GR_LEAF_ORDER && Q8 && A8;
     const int t = threadIdx.x;
     // four lanes per row: quarter q reads uint4 q, q+4, ..., q+4(UQ-1) (UQ of the row's LR / 8: 10 of 40) - issued before the fold, so
     // the DRAM latency overlaps it
@@ -776,7 +871,7 @@ __device__ __forceinline__ void up_body_lds(const RdnaGr& m, const int bx) {
         const uint16_t* su = reinterpret_cast<const uint16_t*>(reinterpret_cast<const uint8_t*>(qu) + r8_soff((size_t) D * LR));
         const uint2* w2 = reinterpret_cast<const uint2*>(qu + (size_t) i * LR);
 #pragma unroll
-        for (int u = 0; u < UQ; ++u) { w8[u] = ntload2(w2 + q + 4 * u); s8[u] = su[(size_t) i * (LR / 32) + ((q + 4 * u) >> 2)]; }
+        for (int u = 0; u < UQ; ++u) { const int ch = LEAF ? UQ * q + u : q + 4 * u; w8[u] = ntload2(w2 + ch); s8[u] = su[(size_t) i * (LR / 32) + (ch >> 2)]; }
     } else {
         const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * LR);
 #pragma unroll
@@ -828,13 +923,16 @@ __device__ __forceinline__ void up_body_lds(const RdnaGr& m, const int bx) {
 #pragma unroll
     for (int k = 0; k < T; ++k) {
         float a = 0.0f;
+        int isum[2] = {0, 0};   // LEAF: the groups 2 q and 2 q + 1
 #pragma unroll
         for (int u = 0; u < UQ; ++u) {
-            const int j = (q + 4 * u) * 8;
-            if constexpr (A8) a = fmaf(d8[u] * lod[k][j >> 5], (float) dot8i(w8[u], *reinterpret_cast<const uint2*>(&loq[k][j >> 2])), a);
+            const int j = (LEAF ? UQ * q + u : q + 4 * u) * 8;
+            if constexpr (LEAF) isum[u >> 2] = dot8i(w8[u], *reinterpret_cast<const uint2*>(&loq[k][j >> 2]), isum[u >> 2]);
+            else if constexpr (A8) a = fmaf(d8[u] * lod[k][j >> 5], (float) dot8i(w8[u], *reinterpret_cast<const uint2*>(&loq[k][j >> 2])), a);
             else if constexpr (Q8) a = dot8q(w8[u], d8[u], *reinterpret_cast<const float4*>(&lo[k][j]), *reinterpret_cast<const float4*>(&lo[k][j + 4]), a);
             else a = dot8(w[u], *reinterpret_cast<const float4*>(&lo[k][j]), *reinterpret_cast<const float4*>(&lo[k][j + 4]), a);
         }
+        if constexpr (LEAF) a = gr_leaf(d8[0] * lod[k][2 * q], isum[0]) + gr_leaf(d8[4] * lod[k][2 * q + 1], isum[1]);
         a += __shfl_xor(a, 1);
         a += __shfl_xor(a, 2);
         acc[k] = a;
@@ -903,7 +1001,7 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
 
 #if __has_include("strata/core/geometry_selected.hpp")
 // [claude] q4gr2-20261206: STRATA_Q4_GR2 (default on; q4 shape only - Flash-Next keeps rdna_gr_fused): the same arithmetic
-// per element as rdna_gr_fused (down_a8_body<T, 2, false> + up_body<T, true, true>, bitwise), rescheduled:
+// per element as rdna_gr_fused (down_a8_body<T, 2, false> + up_body<T, true, true>, bitwise: gr_leaf's order in both), rescheduled:
 //  - the up pass's int8 rows (and R, w_norm, bo_prev at its columns) are issued before the down pass's dot, so their
 //    DRAM time overlaps the down pass and the grid barrier instead of following them;
 //  - the stream sums of squares come from the staging loop's own R' values (H / 4 == TH: one float4 a thread a token),
@@ -919,7 +1017,6 @@ constexpr int UC2 = 2 * UC, UB2 = N / UC2;   // the up pass: 32 columns (one q8_
 // groups instead of 16, half the L2 traffic and staging work; harness: T1-T6 -0.2..0.4 us a read, T7-T8 even); the
 // per-row arithmetic is the same either way
 #if defined(STRATA_GR2_TRACE)   // [claude 12-15] harness-only phase stamps of rdna_gr_fused2 (never in an engine build)
-__device__ unsigned long long g_gr2_tr[256 * 8];
 #define GR2_ST(i) do { if (threadIdx.x == 0) g_gr2_tr[blockIdx.x * 8 + (i)] = wall_clock64(); } while (0)
 #define GR2_STH(i) do { if (threadIdx.x == 0) g_gr2_tr[blockIdx.x * 8 + (i)] = wall_clock64(); } while (0)
 #else
@@ -939,12 +1036,14 @@ __device__ __forceinline__ void grid_barrier_ticket(unsigned long long* cnt, uns
             const unsigned long long tk = atomicAdd(cnt, 1ull);
             lo32 = (unsigned) tk; hi32 = (unsigned) (tk >> 32);
         }
-        const unsigned long long tk = ((unsigned long long) __builtin_amdgcn_readfirstlane(hi32) << 32) | __builtin_amdgcn_readfirstlane(lo32);
+        // readfirstlane returns int: without the cast a low word past 2^31 fills the high word with ones, the target leaves the grid's
+        // boundary and the grid hangs or runs on early (#60; minutes of 16 streams, hours of one)
+        const unsigned long long tk = ((unsigned long long) __builtin_amdgcn_readfirstlane(hi32) << 32) | (unsigned) __builtin_amdgcn_readfirstlane(lo32);
         const unsigned long long target = (tk / nb + 1) * nb;
         for (;;) {
             const unsigned long long v = __hip_atomic_load(cnt, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
             const unsigned long long u = ((unsigned long long) __builtin_amdgcn_readfirstlane((unsigned) (v >> 32)) << 32) |
-                                         __builtin_amdgcn_readfirstlane((unsigned) v);
+                                         (unsigned) __builtin_amdgcn_readfirstlane((unsigned) v);
             if (u >= target) break;
             __builtin_amdgcn_s_sleep(1);
         }
@@ -978,10 +1077,11 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
     const bool up = !inj_blk && ub < UB2;
     const int rr = t >> 2, q = t & 3, uc = rr / UC, dd = rr - uc * UC, ud = ub * UC2 + dd, ui = uc * N + ud;
     uint2 w8[2][UQ];
-    uint4 s8[2];   // the row's UQ fp16 scales (lane quarter q reads chunk q + 4u: scale u)
+    uint4 s8[2];   // the row's UQ fp16 scales
     static_assert(UQ == 8, "rdna_gr_fused2: a row's 8 scales are one uint4");
     uint2 wq[RW2][HQ];
-    float wd[RW2][HQ];
+    float wd[RW2];
+    static_assert(HQ == 4 && H == 1024, "rdna_gr_fused2: a lane is one 32-value group of the slice");
     if (!inj_blk) {
         // the staging inputs first (L2), then the DRAM rows: vector loads return in order, so the staging below
         // waits for its own loads only
@@ -1005,7 +1105,8 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
             const uint2* w2 = reinterpret_cast<const uint2*>(qd + (size_t) row * D + e0);
             const uint16_t* s2 = sd + (size_t) row * (D / 32) + e0 / 32;
 #pragma unroll
-            for (int qq = 0; qq < HQ; ++qq) { wq[r][qq] = ntload2(w2 + lane + 32 * qq); wd[r][qq] = h2f(s2[(lane + 32 * qq) >> 2]); }
+            for (int qq = 0; qq < HQ; ++qq) wq[r][qq] = ntload2(w2 + 4 * lane + qq);   // lane = one group of 32 values (gr_leaf)
+            wd[r] = h2f(s2[lane]);
         }
         // stage R'[c,h] * w_norm, token k = iteration k (thread t: elements 4t..4t+3); row group 0 also takes the sums of squares
 #pragma unroll
@@ -1018,7 +1119,7 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
                 r.x = fmaf(bb.x, gw, r.x); r.y = fmaf(bb.y, gw, r.y); r.z = fmaf(bb.z, gw, r.z); r.w = fmaf(bb.w, gw, r.w);
             }
             const float4 v = make_float4(r.x * gn.x, r.y * gn.y, r.z * gn.z, r.w * gn.w);
-            quant4(v, &xq[k][t], &xd[k][t >> 3], (t & 7) == 0);
+            quant4(v, &xq[k][((t & 7) >> 1) * 64 + (t >> 3) * 2 + (t & 1)], &xd[k][t >> 3], (t & 7) == 0);   // 8-byte words of the groups side by side: no LDS bank conflicts
             if (rg == 0) {
                 const float s = fmaf(r.w, r.w, fmaf(r.z, r.z, fmaf(r.y, r.y, fmaf(r.x, r.x, 0.0f))));
                 const float ws = wsum(s);
@@ -1034,7 +1135,7 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
             const size_t row = (size_t) ui + x * UC;
             const uint2* w2 = reinterpret_cast<const uint2*>(qu + row * LR);
 #pragma unroll
-            for (int u = 0; u < UQ; ++u) w8[x][u] = ntload2(w2 + q + 4 * u);
+            for (int u = 0; u < UQ; ++u) w8[x][u] = ntload2(w2 + UQ * q + u);   // lane quarter q: the 32-value groups 2 q, 2 q + 1
             s8[x] = *reinterpret_cast<const uint4*>(su + row * (LR / 32));
         }
     }
@@ -1089,21 +1190,20 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
         }
 #pragma unroll
         for (int k = 0; k < T; ++k) {
-            float acc[RW2];
+            int acc[RW2];
 #pragma unroll
-            for (int r = 0; r < RW2; ++r) acc[r] = 0.0f;
+            for (int r = 0; r < RW2; ++r) acc[r] = 0;
 #pragma unroll
             for (int qq = 0; qq < HQ; ++qq) {
-                const int ch = lane + 32 * qq;
-                const uint2 av = *reinterpret_cast<const uint2*>(&xq[k][ch * 2]);
-                const float ad = xd[k][ch >> 2];
+                const uint2 av = *reinterpret_cast<const uint2*>(&xq[k][qq * 64 + lane * 2]);
 #pragma unroll
-                for (int r = 0; r < RW2; ++r) acc[r] = fmaf(wd[r][qq] * ad, (float) dot8i(wq[r][qq], av), acc[r]);
+                for (int r = 0; r < RW2; ++r) acc[r] = dot8i(wq[r][qq], av, acc[r]);
             }
+            const float ad = xd[k][lane];
 #pragma unroll
             for (int r = 0; r < RW2; ++r) {
                 const int row = (rg * WV + wv) * RW2 + r;
-                const float v = wsum(acc[r]);
+                const float v = wsum(gr_leaf(wd[r] * ad, acc[r]));
                 if (lane == 0) m.part[((size_t) k * 2 * HC + slice) * PR + row] = v;
             }
         }
@@ -1197,27 +1297,25 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
         quant4(v, &loq[k][f], &lod[k][f >> 3], (f & 7) == 0);
     }
     lds_barrier();
-    float d8[2][UQ];
+    float d8[2][2];
 #pragma unroll
-    for (int x = 0; x < 2; ++x)
-#pragma unroll
-        for (int u = 0; u < UQ; ++u) {
-            const unsigned w = u < 2 ? (u == 0 ? s8[x].x : s8[x].x >> 16) : u < 4 ? (u == 2 ? s8[x].y : s8[x].y >> 16)
-                             : u < 6 ? (u == 4 ? s8[x].z : s8[x].z >> 16) : (u == 6 ? s8[x].w : s8[x].w >> 16);
-            d8[x][u] = h2f((uint16_t) w);
-        }
+    for (int x = 0; x < 2; ++x) {
+        const unsigned w = q == 0 ? s8[x].x : q == 1 ? s8[x].y : q == 2 ? s8[x].z : s8[x].w;
+        d8[x][0] = h2f((uint16_t) w); d8[x][1] = h2f((uint16_t) (w >> 16));
+    }
     float acc[2][T];
 #pragma unroll
     for (int k = 0; k < T; ++k) {   // token-major: a token's int8 lo chunks serve both rows, then die
-        float a0 = 0.0f, a1 = 0.0f;
+        int i0[2] = {0, 0}, i1[2] = {0, 0};
 #pragma unroll
         for (int u = 0; u < UQ; ++u) {
-            const int j = (q + 4 * u) * 8;
-            const uint2 lq = *reinterpret_cast<const uint2*>(&loq[k][j >> 2]);
-            const float ld = lod[k][j >> 5];
-            a0 = fmaf(d8[0][u] * ld, (float) dot8i(w8[0][u], lq), a0);
-            a1 = fmaf(d8[1][u] * ld, (float) dot8i(w8[1][u], lq), a1);
+            const uint2 lq = *reinterpret_cast<const uint2*>(&loq[k][(UQ * q + u) * 2]);
+            i0[u >> 2] = dot8i(w8[0][u], lq, i0[u >> 2]);
+            i1[u >> 2] = dot8i(w8[1][u], lq, i1[u >> 2]);
         }
+        const float l0 = lod[k][2 * q], l1 = lod[k][2 * q + 1];
+        float a0 = gr_leaf(d8[0][0] * l0, i0[0]) + gr_leaf(d8[0][1] * l1, i0[1]);
+        float a1 = gr_leaf(d8[1][0] * l0, i1[0]) + gr_leaf(d8[1][1] * l1, i1[1]);
         a0 += STRATA_DPP(a0, 0xB1);   // = __shfl_xor(a, 1): quad_perm [1,0,3,2]
         a0 += STRATA_DPP(a0, 0x4E);   // = __shfl_xor(a, 2): quad_perm [2,3,0,1]
         a1 += STRATA_DPP(a1, 0xB1);
@@ -1324,10 +1422,11 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
     const bool up = !inj_blk && ub < UB2;
     const int rr = t >> 2, q = t & 3, uc = rr / UC, dd = rr - uc * UC, ud = ub * UC2 + dd, ui = uc * N + ud;
     uint2 w8[2][UQ];
-    uint4 s8[2];   // the row's UQ fp16 scales (lane quarter q reads chunk q + 4u: scale u)
+    uint4 s8[2];   // the row's UQ fp16 scales
     static_assert(UQ == 8, "rdna_gr_fused2: a row's 8 scales are one uint4");
     uint2 wq[RW2][HQ];
-    float wd[RW2][HQ];
+    float wd[RW2];
+    static_assert(HQ == 4 && H == 1024, "rdna_gr_fused2: a lane is one 32-value group of the slice");
     if (!inj_blk) {
         // the staging inputs first (L2), then the DRAM rows: vector loads return in order, so the staging below
         // waits for its own loads only
@@ -1351,7 +1450,8 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
             const uint2* w2 = reinterpret_cast<const uint2*>(qd + (size_t) row * D + e0);
             const uint16_t* s2 = sd + (size_t) row * (D / 32) + e0 / 32;
 #pragma unroll
-            for (int qq = 0; qq < HQ; ++qq) { wq[r][qq] = ntload2(w2 + lane + 32 * qq); wd[r][qq] = h2f(s2[(lane + 32 * qq) >> 2]); }
+            for (int qq = 0; qq < HQ; ++qq) wq[r][qq] = ntload2(w2 + 4 * lane + qq);   // lane = one group of 32 values (gr_leaf)
+            wd[r] = h2f(s2[lane]);
         }
         // stage R'[c,h] * w_norm, token k = iteration k (thread t: elements 4t..4t+3); row group 0 also takes the sums of squares
 #pragma unroll
@@ -1364,7 +1464,7 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
                 r.x = fmaf(bb.x, gw, r.x); r.y = fmaf(bb.y, gw, r.y); r.z = fmaf(bb.z, gw, r.z); r.w = fmaf(bb.w, gw, r.w);
             }
             const float4 v = make_float4(r.x * gn.x, r.y * gn.y, r.z * gn.z, r.w * gn.w);
-            quant4(v, &xq[k][t], &xd[k][t >> 3], (t & 7) == 0);
+            quant4(v, &xq[k][((t & 7) >> 1) * 64 + (t >> 3) * 2 + (t & 1)], &xd[k][t >> 3], (t & 7) == 0);   // 8-byte words of the groups side by side: no LDS bank conflicts
             if (rg == 0) {
                 const float s = fmaf(r.w, r.w, fmaf(r.z, r.z, fmaf(r.y, r.y, fmaf(r.x, r.x, 0.0f))));
                 const float ws = wsum(s);
@@ -1380,7 +1480,7 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
             const size_t row = (size_t) ui + x * UC;
             const uint2* w2 = reinterpret_cast<const uint2*>(qu + row * LR);
 #pragma unroll
-            for (int u = 0; u < UQ; ++u) w8[x][u] = ntload2(w2 + q + 4 * u);
+            for (int u = 0; u < UQ; ++u) w8[x][u] = ntload2(w2 + UQ * q + u);   // lane quarter q: the 32-value groups 2 q, 2 q + 1
             s8[x] = *reinterpret_cast<const uint4*>(su + row * (LR / 32));
         }
     }
@@ -1435,21 +1535,20 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
         }
 #pragma unroll
         for (int k = 0; k < T; ++k) {
-            float acc[RW2];
+            int acc[RW2];
 #pragma unroll
-            for (int r = 0; r < RW2; ++r) acc[r] = 0.0f;
+            for (int r = 0; r < RW2; ++r) acc[r] = 0;
 #pragma unroll
             for (int qq = 0; qq < HQ; ++qq) {
-                const int ch = lane + 32 * qq;
-                const uint2 av = *reinterpret_cast<const uint2*>(&xq[k][ch * 2]);
-                const float ad = xd[k][ch >> 2];
+                const uint2 av = *reinterpret_cast<const uint2*>(&xq[k][qq * 64 + lane * 2]);
 #pragma unroll
-                for (int r = 0; r < RW2; ++r) acc[r] = fmaf(wd[r][qq] * ad, (float) dot8i(wq[r][qq], av), acc[r]);
+                for (int r = 0; r < RW2; ++r) acc[r] = dot8i(wq[r][qq], av, acc[r]);
             }
+            const float ad = xd[k][lane];
 #pragma unroll
             for (int r = 0; r < RW2; ++r) {
                 const int row = (rg * WV + wv) * RW2 + r;
-                const float v = wsum(acc[r]);
+                const float v = wsum(gr_leaf(wd[r] * ad, acc[r]));
                 if (lane == 0) (m.part + (size_t) to * 2 * HC * PR)[((size_t) k * 2 * HC + slice) * PR + row] = v;
             }
         }
@@ -1543,27 +1642,25 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
         quant4(v, &loq[k][f], &lod[k][f >> 3], (f & 7) == 0);
     }
     lds_barrier();
-    float d8[2][UQ];
+    float d8[2][2];
 #pragma unroll
-    for (int x = 0; x < 2; ++x)
-#pragma unroll
-        for (int u = 0; u < UQ; ++u) {
-            const unsigned w = u < 2 ? (u == 0 ? s8[x].x : s8[x].x >> 16) : u < 4 ? (u == 2 ? s8[x].y : s8[x].y >> 16)
-                             : u < 6 ? (u == 4 ? s8[x].z : s8[x].z >> 16) : (u == 6 ? s8[x].w : s8[x].w >> 16);
-            d8[x][u] = h2f((uint16_t) w);
-        }
+    for (int x = 0; x < 2; ++x) {
+        const unsigned w = q == 0 ? s8[x].x : q == 1 ? s8[x].y : q == 2 ? s8[x].z : s8[x].w;
+        d8[x][0] = h2f((uint16_t) w); d8[x][1] = h2f((uint16_t) (w >> 16));
+    }
     float acc[2][T];
 #pragma unroll
     for (int k = 0; k < T; ++k) {   // token-major: a token's int8 lo chunks serve both rows, then die
-        float a0 = 0.0f, a1 = 0.0f;
+        int i0[2] = {0, 0}, i1[2] = {0, 0};
 #pragma unroll
         for (int u = 0; u < UQ; ++u) {
-            const int j = (q + 4 * u) * 8;
-            const uint2 lq = *reinterpret_cast<const uint2*>(&loq[k][j >> 2]);
-            const float ld = lod[k][j >> 5];
-            a0 = fmaf(d8[0][u] * ld, (float) dot8i(w8[0][u], lq), a0);
-            a1 = fmaf(d8[1][u] * ld, (float) dot8i(w8[1][u], lq), a1);
+            const uint2 lq = *reinterpret_cast<const uint2*>(&loq[k][(UQ * q + u) * 2]);
+            i0[u >> 2] = dot8i(w8[0][u], lq, i0[u >> 2]);
+            i1[u >> 2] = dot8i(w8[1][u], lq, i1[u >> 2]);
         }
+        const float l0 = lod[k][2 * q], l1 = lod[k][2 * q + 1];
+        float a0 = gr_leaf(d8[0][0] * l0, i0[0]) + gr_leaf(d8[0][1] * l1, i0[1]);
+        float a1 = gr_leaf(d8[1][0] * l0, i1[0]) + gr_leaf(d8[1][1] * l1, i1[1]);
         a0 += STRATA_DPP(a0, 0xB1);   // = __shfl_xor(a, 1): quad_perm [1,0,3,2]
         a0 += STRATA_DPP(a0, 0x4E);   // = __shfl_xor(a, 2): quad_perm [2,3,0,1]
         a1 += STRATA_DPP(a1, 0xB1);
@@ -1637,6 +1734,8 @@ __global__ void __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(STRATA_
     }
     GR2_STH(4);
 }
+#include "rdna_gr_once.cuh"
+#include "rdna_gr_once32.cuh"
 #endif
 #endif
 
@@ -1679,6 +1778,39 @@ static volatile float* inj_rec() {
     if (!d) cudaHostGetDevicePointer(&d, (void*) h, 0);
     return (volatile float*) d;
 }
+// [claude 12-24] A grid-barrier kernel needs every one of its groups on the card at the same time, so the card must have clearly more places
+// than the grid has groups: with few to spare, one kernel of another queue (or of another program) leaves holes no group fits, and the
+// groups that did get a place wait at the barrier for good.  Measured beside a small kernel on a second queue (7900 XTX, some with WGPs
+// masked off): 168 groups on 192 or 200 places, 160 on 192 and 144 on 160 or 168 stood still, 160 on 210 and 144 on 192 never did.
+// Asked once per card from the built kernel's registers and local memory; a launch without room takes the form without a barrier (or with
+// a smaller grid), which writes the same bytes.
+bool gr_room_of(const void* kernel, int grid, int dev, const char* what) {
+#if defined(STRATA_USE_HIP)
+    // (not hipOccupancyMaxActiveBlocksPerMultiprocessor: it counts half of a WGP's local memory)
+    int cus = 0, regs = 0, lds = 0, priv = 0;
+    hipFunction_t f = nullptr;
+    hipDeviceProp_t pr;
+    if (cudaDeviceGetAttribute(&cus, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || cus <= 0 || hipGetFuncBySymbol(&f, kernel) != hipSuccess ||
+        hipFuncGetAttribute(&regs, HIP_FUNC_ATTRIBUTE_NUM_REGS, f) != hipSuccess || hipFuncGetAttribute(&lds, HIP_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, f) != hipSuccess ||
+        hipFuncGetAttribute(&priv, HIP_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, f) != hipSuccess || regs <= 0 || hipGetDeviceProperties(&pr, dev) != hipSuccess)
+        return true;   // unknown: as before
+    // a WGP: 4 SIMDs of 16 wave32 slots, 128 KiB of local memory; a SIMD's registers: 1536 in steps of 24, gfx1102 / gfx1103 1024 in steps of 16
+    const bool small = std::strncmp(pr.gcnArchName, "gfx1102", 7) == 0 || std::strncmp(pr.gcnArchName, "gfx1103", 7) == 0;
+    const int file = small ? 1024 : 1536, step = small ? 16 : 24, waves = std::min(16, file / ((regs + step - 1) / step * step)) * 4;
+    const int per = std::min(waves / WV, lds > 0 ? (128 << 10) / ((lds + 1023) / 1024 * 1024) : 1 << 20);
+    static const int test_cus = [] { const char* v = std::getenv("STRATA_TEST_GR_WGPS"); return v ? std::atoi(v) : 0; }();   // a smaller card, for the tests
+    if (test_cus > 0) cus = test_cus;
+    // (private memory, registers spilled: the runtime may run fewer waves at a time when the card has no room for it, and the barrier would stand)
+    const bool ok = priv == 0 && (long long) grid * 100 <= (long long) cus * per * 77;
+    static const bool log = std::getenv("STRATA_GR_ROOM_LOG") != nullptr;
+    if (log || !ok) std::fprintf(stderr, "strata mixer: %s needs %d groups on the card at once, GPU %d holds %d x %d (%d registers, %d bytes, %d private): %s\n", what, grid, dev, cus, per, regs, lds, priv, ok ? "ok" : "too few to spare, the form without that barrier runs instead");
+    return ok;
+#else
+    return true;
+#endif
+}
+#define GR_ROOM(grid, ...) ([](int g_) { static signed char c_[64] = {}; int d_ = 0; if (cudaGetDevice(&d_) != cudaSuccess || d_ < 0 || d_ >= 64) return true; \
+    if (c_[d_] == 0) c_[d_] = gr_room_of(reinterpret_cast<const void*>(&__VA_ARGS__), g_, d_, #__VA_ARGS__) ? 1 : 2; return c_[d_] == 1; }(grid))
 template <int T>
 void launch(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si) {
     static const int only = [] { const char* v = std::getenv("STRATA_GR_RDNA_ONLY"); return v ? std::atoi(v) : 0; }();   // bench: 1 down, 2 up
@@ -1706,19 +1838,19 @@ void launch(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si) {
 #if __has_include("strata/core/geometry_selected.hpp")
             // [claude 12-15] profiled too: the production kernel, its time in the "down" stamp ("up" ~0) - the profiler no longer
             // switches to the two-kernel read
-            if (inj_up && fused && m.bar != nullptr) {
+            if (inj_up && fused && m.bar != nullptr && GR_ROOM(gr2_nbx<T>() * 2 * HC, rdna_gr_fused2<T>)) {
                 static const bool gr2 = [] { const char* v = std::getenv("STRATA_Q4_GR2"); return !(v && v[0] == '0'); }();
                 if (gr2) {
                     // [claude 12-15] STRATA_GR_HALF=1: even 4..8 rows as two half-grids of fused2<T/2> (exact; opt-in)
                     static const bool half = [] { const char* v = std::getenv("STRATA_GR_HALF"); return v && v[0] == '1'; }();
                     if constexpr (T % 2 == 0 && T >= 4) {
-                        if (half) { rdna_gr_fused2h<T / 2><<<gr2_nbx<T / 2>() * 2 * HC * 2, TH, 0, st>>>(m); if (sb) gpu_stamp(sb, si + 1, st); return; }
+                        if (half && GR_ROOM(gr2_nbx<T / 2>() * 2 * HC * 2, rdna_gr_fused2h<T / 2>)) { rdna_gr_fused2h<T / 2><<<gr2_nbx<T / 2>() * 2 * HC * 2, TH, 0, st>>>(m); if (sb) gpu_stamp(sb, si + 1, st); return; }
                     }
                     rdna_gr_fused2<T><<<gr2_nbx<T>() * 2 * HC, TH, 0, st>>>(m); if (sb) gpu_stamp(sb, si + 1, st); return;
                 }
             }
 #endif
-            if (inj_up && fused && m.bar != nullptr && sb == nullptr) {   // one launch (the profiler's stamps need two)
+            if (inj_up && fused && m.bar != nullptr && sb == nullptr && GR_ROOM(NBX * 2 * HC, rdna_gr_fused<T>)) {   // one launch (the profiler's stamps need two)
                 rdna_gr_fused<T><<<NBX * 2 * HC, TH, 0, st>>>(m);
                 return;
             }
@@ -1777,6 +1909,14 @@ bool rdna_r8_scratch_init(long long elems) {
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
     if (g_gr_bar[dev] == nullptr) {   // STRATA_GR_FUSED's barrier words
         if (cudaMalloc(&g_gr_bar[dev], 64) != cudaSuccess || cudaMemset(g_gr_bar[dev], 0, 64) != cudaSuccess) return false;
+#if __has_include("strata/core/geometry_selected.hpp")
+        if (cudaMalloc(&g_gr_fold[dev], kOnceFold * sizeof(float)) != cudaSuccess) return false;
+        // rdna_gr_once32's fold buffer (1 MiB) only where windows pass 16 rows (STRATA_BATCH_ROWS): without it the head card of a 16-stream
+        // IQ4 pair is at the edge of the short prompts' own read buffers - 2 MiB less free sent every 1K read through the loan.
+        // (Not at the first such read: that is inside a stream capture, where an allocation fails the capture.)
+        static const bool w32 = [] { const char* e = std::getenv("STRATA_BATCH_ROWS"); if (!(e && *e)) e = std::getenv("STRATA_BATCH_ROWS_MAX"); return e != nullptr && std::atoi(e) > kGrWideT; }();
+        if (w32 && cudaMalloc(&g_gr_fold32[dev], kOnce32Fold * sizeof(float)) != cudaSuccess) return false;
+#endif
     }
     for (int r = 0; r < 2; ++r)
         if (g_r8_scratch[dev][r] == nullptr && cudaMalloc(&g_r8_scratch[dev][r], (size_t) elems * 2) != cudaSuccess) return false;
@@ -1788,8 +1928,7 @@ const uint16_t* rdna_r8_to_bf16(const int8_t* r8, long long rows, long long cols
     cudaGetDevice(&dev);
     uint16_t* out = (dev >= 0 && dev < 64) ? g_r8_scratch[dev][role & 1] : nullptr;
     if (out == nullptr) {
-        std::fprintf(stderr, "rdna_r8_to_bf16: no scratch on device %d\n", dev);
-        std::exit(1);
+        strata::kernels::launch_failed("rdna_r8_to_bf16: no scratch on device %d\n", dev);
     }
     const long long n = rows * cols;
     const uint16_t* sc = reinterpret_cast<const uint16_t*>(reinterpret_cast<const uint8_t*>(r8) + r8_soff((size_t) n));
@@ -1829,12 +1968,75 @@ void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* s
 template <int T>
 static void launch_wide(const RdnaGrWide& m, cudaStream_t st) { rdna_gr_fused2<T><<<gr2_nbx<T>() * 2 * HC, TH, 0, st>>>(m); }
 #if defined(STRATA_GR2_TRACE)
+__global__ void gr2_go_kernel(int us) { g_gr2_go = wall_clock64() + (unsigned long long) us * 100; }
+void gr2_trace_go(int us, void* s) { gr2_go_kernel<<<1, 1, 0, (cudaStream_t) s>>>(us); }
 void gr2_trace_read(unsigned long long* h) { cudaMemcpyFromSymbol(h, g_gr2_tr, sizeof(g_gr2_tr)); }   // harness only
 #endif
 template <int T>
 static void launch_half_wide(const RdnaGrWide& m, cudaStream_t st) { rdna_gr_fused2h<T><<<gr2_nbx<T>() * 2 * HC * 2, TH, 0, st>>>(m); }
 static thread_local bool g_wide_q8 = false;
 bool rdna_gr_wide_q8() { return g_wide_q8; }
+const void* rdna_gr_barrier_words(int dev) { return dev >= 0 && dev < 64 ? g_gr_bar[dev] : nullptr; }
+void gr_receive_attach(float* mine, long long n, const TpXArgs& tx) {
+    if (t_recv_mine != nullptr) {   // the sum before was never taken in: the window's text would be wrong without a word
+        strata::kernels::launch_failed("strata mixer: a sum over both cards is still to be received when the next one starts\n");
+    }
+    t_recv = GrRecv{tx.my_inbox, tx.my_flag, tx.epoch_d, tx.k, tx.rank, tx.vram};
+    t_recv_mine = mine; t_recv_n = n;
+}
+void gr_receive_drop() { t_recv_mine = nullptr; }
+bool gr_receive_pending() { return t_recv_mine != nullptr; }
+void gr_receive_settle(void* stream) {
+    if (t_recv_mine == nullptr) return;
+    tp_exchange(t_recv_mine, nullptr, t_recv.in, nullptr, t_recv.flag, t_recv.epoch_d, t_recv.k, 0, reinterpret_cast<unsigned*>(t_recv_mine) /* unused */, t_recv_n, t_recv.rank, 3, stream, t_recv.vram);
+    t_recv_mine = nullptr;
+}
+// whether the attached receive is exactly these rows' bo_prev
+static bool gr_receive_takes(const FusedGrArgs* a, int n_tok, void*) {
+    if (t_recv_mine == nullptr || t_recv_n != (long long) n_tok * N) return false;
+    for (int t = 0; t < n_tok; ++t) if (!a[t].apply || a[t].bo_prev != t_recv_mine + (size_t) t * N) return false;
+    return true;
+}
+// [claude 12-24] STRATA_GR_ONCE32 (default on): a 17..32-row window's hc read in ONE rdna_gr_once32 launch (rdna_gr_once.cuh's
+// conditions).  false = not taken.  The rows' q8_1 images are written when row 0 names one (rdna_gr_wide_q8()).
+bool rdna_gr_read_once32(const FusedGrArgs* a, int n_tok, void* stream) {
+    g_wide_q8 = false;
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_GR_ONCE32");
+        if (v && v[0] == '0') return false;
+        for (const char* k : {"STRATA_GR_HALF", "STRATA_GR_RDNA_A8", "STRATA_GR_INJ_UP", "STRATA_GR_FUSED"}) { const char* e = std::getenv(k); if (!(e && e[0] == '1')) return false; }
+        for (const char* k : {"STRATA_GR_ONCE", "STRATA_GR_HALF16", "STRATA_Q4_GR2"}) { const char* e = std::getenv(k); if (e && e[0] == '0') return false; }
+        const char* o = std::getenv("STRATA_GR_RDNA_ONLY");
+        return !(o && std::atoi(o) != 0);
+    }();
+    if (!on || n_tok <= kGrWideT || n_tok > kOnce32T || a[0].r8_down == nullptr || a[0].r8_up == nullptr) return false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64 || g_gr_bar[dev] == nullptr) return false;
+    if (!GR_ROOM(ONCE32_GRID, rdna_gr_once32<GrNoRecv>)) return false;   // (two rdna_gr_once launches)
+    if (g_gr_fold32[dev] == nullptr) return false;   // (rdna_r8_scratch_init: only where windows pass 16 rows)
+    RdnaGrOnce32 m{};
+    for (int t = 0; t < kOnce32T; ++t) {
+        const FusedGrArgs& x = a[t < n_tok ? t : 0];
+        if (x.r8_down != a[0].r8_down || x.r8_up != a[0].r8_up || x.w_norm != a[0].w_norm || x.w_inject != a[0].w_inject || x.eps != a[0].eps ||
+            (x.q8_mixed != nullptr) != (a[0].q8_mixed != nullptr))
+            return false;   // one layer's weights for every row (rdna_gr_once reads row 0's)
+        GrRow32& r = m.a[t];
+        r.R = x.R; r.R_out = x.R_out; r.bo = x.apply ? x.bo_prev : x.R; r.inj = x.apply ? x.inj_prev : x.R;
+        r.lo = x.lo; r.rs = x.rs; r.inject_out = x.inject_out; r.mixed = x.mixed; r.q8 = x.q8_mixed;
+        if (x.apply) m.apply |= 1u << t;
+    }
+    m.w_norm = a[0].w_norm; m.w_inject = a[0].w_inject; m.r8_down = a[0].r8_down; m.r8_up = a[0].r8_up;
+    m.fold = g_gr_fold32[dev]; m.bar = g_gr_bar[dev]; m.n = n_tok; m.eps = a[0].eps; m.q8 = a[0].q8_mixed != nullptr ? 1 : 0;
+    g_wide_q8 = m.q8 != 0;
+    if (gr_receive_takes(a, n_tok, stream) && GR_ROOM(ONCE32_GRID, rdna_gr_once32<GrRecv>)) {
+        rdna_gr_once32<GrRecv><<<ONCE32_GRID, TH, 0, (cudaStream_t) stream>>>(m, t_recv);
+        t_recv_mine = nullptr;
+        return true;
+    }
+    gr_receive_settle(stream);
+    rdna_gr_once32<GrNoRecv><<<ONCE32_GRID, TH, 0, (cudaStream_t) stream>>>(m, GrNoRecv{});
+    return true;
+}
 bool rdna_gr_read_wide(const FusedGrArgs* a, int n_tok, float* scratch, void* stream) {
     g_wide_q8 = false;
     static const bool on = [] { const char* v = std::getenv("STRATA_GR_WIDE"); return v != nullptr && v[0] == '1'; }();
@@ -1856,8 +2058,29 @@ bool rdna_gr_read_wide(const FusedGrArgs* a, int n_tok, float* scratch, void* st
     // bytes are fused2<(n+1)/2>'s as for an even count (C9 profile: 8 + 1 slices cost +0.46 ms a window)
     static const bool odd16 = [] { const char* v = std::getenv("STRATA_GR_ODD16"); return !(v && v[0] == '0'); }();
     const bool odd = odd16 && n_tok % 2 == 1;
+    // [claude 12-24] STRATA_GR_ONCE (default on): rdna_gr_once for 9..16 rows (one kernel, the count an argument)
+    static const bool once = [] { const char* v = std::getenv("STRATA_GR_ONCE"); return !(v && v[0] == '0'); }();
+    if (once && half16 && half && a8 && inj_up && fused && gr2 && only == 0 && (n_tok > kFusedGrMaxT || t_recv_mine != nullptr) && n_tok <= 16 && scratch != nullptr &&
+        a[0].r8_down != nullptr && a[0].r8_up != nullptr && GR_ROOM(ONCE_GRID, rdna_gr_once<GrNoRecv>)) {
+        int dev = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64 && g_gr_bar[dev] != nullptr && g_gr_fold[dev] != nullptr) {
+            RdnaGrOnce m{};
+            for (int t = 0; t < kGrWideT; ++t) m.a[t] = a[t < n_tok ? t : 0];
+            m.n = n_tok; m.fold = g_gr_fold[dev]; m.bar = g_gr_bar[dev];
+            cudaStream_t st = (cudaStream_t) stream;
+            g_wide_q8 = a[0].q8_mixed != nullptr;
+            if (gr_receive_takes(a, n_tok, stream) && GR_ROOM(ONCE_GRID, rdna_gr_once<GrRecv>)) {
+                rdna_gr_once<GrRecv><<<ONCE_GRID, TH, 0, st>>>(m, t_recv);
+                t_recv_mine = nullptr;
+                return true;
+            }
+            gr_receive_settle(stream);
+            rdna_gr_once<GrNoRecv><<<ONCE_GRID, TH, 0, st>>>(m, GrNoRecv{});
+            return true;
+        }
+    }
     if (half16 && half && a8 && inj_up && fused && gr2 && only == 0 && n_tok > kFusedGrMaxT && n_tok <= 16 && (n_tok % 2 == 0 || odd) &&
-        scratch != nullptr && a[0].r8_down != nullptr && a[0].r8_up != nullptr) {
+        scratch != nullptr && a[0].r8_down != nullptr && a[0].r8_up != nullptr && GR_ROOM(gr2_nbx<8>() * 2 * HC * 2, rdna_gr_fused2h<8>)) {
         const int np = n_tok + (odd ? 1 : 0);
         RdnaGrWide m;
         for (int t = 0; t < n_tok; ++t) m.a[t] = a[t];
@@ -1883,6 +2106,7 @@ bool rdna_gr_read_wide(const FusedGrArgs* a, int n_tok, float* scratch, void* st
             m.bar = g_gr_bar[dev];
             cudaStream_t st = (cudaStream_t) stream;
             g_wide_q8 = a[0].q8_mixed != nullptr;
+            gr_receive_settle(stream);
             switch (np / 2) {
                 case 5: launch_half_wide<5>(m, st); break;
                 case 6: launch_half_wide<6>(m, st); break;
@@ -1892,7 +2116,7 @@ bool rdna_gr_read_wide(const FusedGrArgs* a, int n_tok, float* scratch, void* st
             return true;
         }
     }
-    if (!on || !a8 || !inj_up || !fused || !gr2 || only != 0 || n_tok <= kFusedGrMaxT || n_tok > 14 || scratch == nullptr) return false;
+    if (!on || !a8 || !inj_up || !fused || !gr2 || only != 0 || n_tok <= kFusedGrMaxT || n_tok > 14 || scratch == nullptr || !GR_ROOM(gr2_nbx<14>() * 2 * HC, rdna_gr_fused2<14>)) return false;
     if (a[0].r8_down == nullptr || a[0].r8_up == nullptr) return false;
     RdnaGrWide m;
     for (int t = 0; t < n_tok; ++t) { m.a[t] = a[t]; m.a[t].q8_mixed = nullptr; }   // [claude 12-19] q8 image: the half path only
@@ -1902,6 +2126,7 @@ bool rdna_gr_read_wide(const FusedGrArgs* a, int n_tok, float* scratch, void* st
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64 || g_gr_bar[dev] == nullptr) return false;
     m.bar = g_gr_bar[dev];
     cudaStream_t st = (cudaStream_t) stream;
+    gr_receive_settle(stream);
     switch (n_tok) {
         case 9: launch_wide<9>(m, st); break;
         case 10: launch_wide<10>(m, st); break;

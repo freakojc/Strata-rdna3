@@ -1,3 +1,6 @@
+#if __has_include("strata/core/geometry_selected.hpp")
+#include "strata/kernels/own_dispatch_mark.hpp"
+#endif
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/kacq.cuh"   // [claude] q4aql: STRATA_KACQ (in-kernel acquire, selected geometries)
 #include "s26_tsum.cuh"
@@ -537,9 +540,12 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
     if (n_tok == 1 && ldy >= n_out) { bf16_gemv_fp32_mmvf(x, w, y, n_in, n_out, stream); return; }
 #if STRATA_W16
     if (n_tok > 16) {   // [claude 12-15] W32: 17..32 rows in 16-row launches (each row as before)
-        for (int c0 = 0; c0 < n_tok; c0 += 16)
+        static const bool beside = [] { const char* v = std::getenv("STRATA_MMVF_PARTS"); return !(v && v[0] == '0'); }();
+        for (int c0 = 0; c0 < n_tok; c0 += 16) {
+            if (c0 > 0 && beside) own_dispatch_mark((cudaStream_t) stream);   // [claude 12-24] (other rows of the same projection)
             bf16_gemv_fp32_mmvf_multi(x + (size_t) c0 * (size_t) ldx, ldx, w, y + (size_t) c0 * (size_t) ldy, ldy, n_in, n_out,
                                       n_tok - c0 < 16 ? n_tok - c0 : 16, stream);
+        }
         return;
     }
 #endif
@@ -641,6 +647,10 @@ void bf16_gemv_fp32_mmvf_cols(const float* x, const uint16_t* w, float* y, int64
     constexpr int kCols = 16;   // [claude 12-16] W16 builds: 9..16 columns in one launch (router weight read once; each column bitwise)
     for (int c0 = 0; c0 < ncols; c0 += kCols) {
         const int nc = ncols - c0 < kCols ? ncols - c0 : kCols;
+        // [claude 12-24] 17..32 columns: the second part beside the first (other rows of the same projection), as mmvf_multi's
+        // own parts; the router of a 32-row window came through here and ran them one after the other
+        static const bool beside = [] { const char* v = std::getenv("STRATA_MMVF_PARTS"); return !(v && v[0] == '0'); }();
+        if (c0 > 0 && beside) own_dispatch_mark((cudaStream_t) stream);
 #else
     for (int c0 = 0; c0 < ncols; c0 += 8) {
         const int nc = ncols - c0 < 8 ? ncols - c0 : 8;

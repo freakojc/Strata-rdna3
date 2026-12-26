@@ -559,8 +559,8 @@ def make_guard(ctx: Context) -> str | None:
         return None
     mine = " and ".join(ec.MAKE_NAMES[m] for m in GPU_MAKES if m in have)
     return (f"The engine installed here is for {mine} cards, but this update would give your PC {ec.MAKE_NAMES[want]} one. "
-            f"Nothing was changed. If you really changed your graphics card, download the {ec.MAKE_NAMES[want]} version "
-            f"from {ec.RELEASES_URL}.")
+            f"Nothing was changed. If you really changed your graphics card, ask for that engine by name: "
+            f"strata update --backend {want} --feed <where it is>.")
 
 
 def _choose_engine(feed: feedmod.Feed, ctx: Context, state: State) -> tuple[dict, feedmod.EnginePackage | None]:
@@ -684,6 +684,7 @@ def stage_engine(ctx: Context, feed: feedmod.Feed, pkg: feedmod.EnginePackage, a
         try:
             ec.verify_signature(component, {**ctx.environ, ec.ENV_REQUIRE_SIGNED: "1"})
             ec.verify(component, full=True)
+            ec.refuse_unlisted(component)
         except ec.ComponentProblem as exc:
             raise UpdateError(f"the package failed its check: {exc}", 5) from None
         finally:
@@ -849,6 +850,14 @@ def default_test_start(stage_root: Path, component: ec.EngineComponent, ctx: Con
             raise TestStartFailed(component.version, "no installed model to test with")
         return binary_smoke(component)
     from strata_control import profiles, runtime
+    try:                                                 # the user's own start is told to wait instead of loading a second model beside this one
+        lease = runtime.acquire_activity_lease(shared=False)
+    except OSError:
+        lease = None
+    except profiles.ProfileError as exc:
+        if "lease" in str(exc):                          # a server came up since the last look
+            raise Busy([{"profile": "a running Strata server", "state": "serving"}]) from None
+        lease = None
     sandbox = Path(tempfile.mkdtemp(prefix="t-", dir=stage_root))
     try:
         cfg = json.loads(source.read_text(encoding="utf-8-sig"))
@@ -893,6 +902,8 @@ def default_test_start(stage_root: Path, component: ec.EngineComponent, ctx: Con
                 except Exception:                       # noqa: BLE001 - stopping a sandbox is best effort
                     pass
     finally:
+        if lease is not None:
+            os.close(lease)
         shutil.rmtree(longpath.long_path(sandbox), ignore_errors=True)
 
 
@@ -908,13 +919,23 @@ def _move_dir(source: Path, destination: Path) -> None:
     raise UpdateError(f"the new engine could not be moved into place ({last})", 6)
 
 
-def prune_engines(root: Path, keep: set[str]) -> list[str]:
+def prune_engines(root: Path, keep: set[str], like: ec.EngineComponent) -> list[str]:
+    """Remove the older builds of the engine `like` (the same platform, backend and variant). An engine of another kind (a CPU fallback,
+    one for a second make of card) stays."""
+    kind = (like.platform, like.backend, like.variant)
     removed = []
     folder = ec.engine_dir(root)
     if not folder.is_dir():
         return removed
     for entry in sorted(folder.iterdir()):
         if entry.is_dir() and not entry.name.startswith(".") and entry.name not in keep:
+            try:
+                found = ec.read_manifest(entry)
+                same = (found.platform, found.backend, found.variant) == kind
+            except (ec.ComponentProblem, OSError):       # a broken one: by its name (folder_name)
+                same = entry.name.endswith("-" + "-".join(x for x in kind if x))
+            if not same:
+                continue
             try:
                 shutil.rmtree(longpath.long_path(entry))
                 removed.append(entry.name)
@@ -1016,7 +1037,7 @@ def update_engine(ctx: Context, feed: feedmod.Feed, state: State) -> dict:
         after_identity = preset_marks.identity_of(chosen, pkg.manifest_sha256)
         mark = preset_marks.mark_engine_changed(before_identity, after_identity, base=ctx.state_base)
         keep = {final.name} | ({previous} if previous else set())
-        removed = prune_engines(root, keep)
+        removed = prune_engines(root, keep, chosen)
         state.history({"at": (ctx.now or dt.datetime.now(dt.timezone.utc)).isoformat(), "action": "update-engine",
                        "from": before_installed.version if before_installed else None, "to": pkg.version, "ok": True,
                        "detail": smoke.get("mode")})

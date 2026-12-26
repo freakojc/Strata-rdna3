@@ -1,6 +1,11 @@
 // src/core/session.cpp - one token through all 48 layers.  See the header for why the graphs are per-layer.
 #include "strata/core/session.hpp"
+#if __has_include("strata/core/geometry_selected.hpp")
+#include "strata/core/on_device.hpp"
+#include "strata/kernels/verify_kernels.hpp"
+#endif
 #include "strata/core/pin_budget.hpp"
+#include "strata/core/record.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/core/progress.hpp"
 
@@ -12,6 +17,7 @@
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/kernels/ngram.hpp"
 
+#include <stdexcept>
 #include <cuda_runtime.h>
 
 #include <atomic>
@@ -65,6 +71,9 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
     uint64_t n = 0;
     n += gdn_buffers_bytes(g);
     n += (uint64_t) gdn_n * gdn_state_floats(g) * 4;
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (g.ssm_state_size == 128) n += (uint64_t) gdn_n * strata::kernels::gdn_pend_floats(g.ssm_v_heads) * 4 + SESSION_STATE_ALIGN;   // [claude 12-24] gdn_lazy
+#endif
     // One QSA state carries the RoPE table; the others borrow it (P7: 64 MiB per layer at 262K).
     if (g.n_qsa_layers() > 0)
         n += qsa_state_bytes(g, max_cells, share_rope == nullptr) + (uint64_t) (q_n - 1) * qsa_state_bytes(g, max_cells, false);
@@ -107,6 +116,17 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
 
     gdn_buffers_init(g, take(gdn_buffers_bytes(g)), s.gdn);
     s.gdn_state = (float*) take((uint64_t) s.gdn_alloc * gdn_state_floats(g) * 4);
+#if __has_include("strata/core/geometry_selected.hpp")
+    s.gdn_lazy.reset();
+    if (g.ssm_state_size == 128 && s.gdn_alloc > 0) {   // [claude 12-24] (the counts are zeroed before the first window writes there: gdn_lazy_ready)
+        s.gdn_lazy = std::make_shared<SessionState::GdnLazy>();
+        s.gdn_lazy->pend_stride = strata::kernels::gdn_pend_floats(g.ssm_v_heads);
+        s.gdn_lazy->state_stride = (int64_t) gdn_state_floats(g);
+        s.gdn_lazy->h_v = (int) g.ssm_v_heads; s.gdn_lazy->layers = (int) s.gdn_alloc;
+        s.gdn_lazy->pend = (float*) take((uint64_t) s.gdn_alloc * s.gdn_lazy->pend_stride * 4);
+        if (cudaMemset(s.gdn_lazy->pend, 0, (size_t) (s.gdn_alloc * s.gdn_lazy->pend_stride) * 4) != cudaSuccess) { (void) cudaGetLastError(); s.gdn_lazy.reset(); }
+    }
+#endif
 
     // the QSA states are separate allocations carved from one arena, because `QsaState` is a struct of
     // pointers and `qsa_state_init` writes them - a contiguous array would need the arena to be laid out the
@@ -155,6 +175,21 @@ void window_reset();   // metal/src/engine/window.cpp: the decode window's runni
 namespace strata::core {
 #endif
 
+#if __has_include("strata/core/geometry_selected.hpp")
+void gdn_settle(const SessionState& s, bool wait) {
+    SessionState::GdnLazy* const z = s.gdn_lazy.get();
+    if (z == nullptr || !z->dirty) return;
+    const OnDevice on(z->device);
+    strata::kernels::gdn_lazy_settle(s.gdn_state, z->state_stride, z->pend, z->pend_stride, z->h_v, z->layers, z->stream);
+    // still pending when that fails: the next reader must not take the state for written (a second write-back finds the counts at zero)
+    if (wait && cudaStreamSynchronize((cudaStream_t) z->stream) != cudaSuccess) {
+        throw std::runtime_error("gdn_settle: the write-back of the recurrence state failed");
+    }
+    z->dirty = false;
+    z->full = false;
+}
+#endif
+
 void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream) {
 #if defined(STRATA_GPU_METAL)
     // the running state lives in the Metal decode window; the session's own device buffers are not read there
@@ -176,7 +211,7 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
         cudaMemsetAsync(s.block.R, 0, (size_t) g.hc * g.n_embd * 4, cs);
     }
     // every owned GDN layer's recurrence and conv history
-    cudaMemsetAsync(s.gdn_state, 0, (size_t) s.gdn_alloc * gdn_state_floats(g) * 4, cs);
+    cudaMemsetAsync(STRATA_GDN_FLAT(s), 0, (size_t) s.gdn_alloc * gdn_state_floats(g) * 4, cs);
     // and every owned QSA layer's cache and indexer
     for (int64_t j = 0; j < s.qsa_alloc; ++j) qsa_state_zero(s.qsa_states[s.qsa_ord0 + j], g, stream);
     // **AND THE PLE'S CONV HISTORY AND TOKEN WINDOW.**  A sequence that started with a warm history would
@@ -196,7 +231,7 @@ void gdn_point_at(const ModelGeometry& g, int64_t layer, SessionState& s) {
     if (is_qsa_layer(g, layer)) return;
     int64_t gdn_index = 0;
     for (int64_t l = 0; l < layer; ++l) if (!is_qsa_layer(g, l)) ++gdn_index;
-    s.gdn.state = s.gdn_state + (size_t) (gdn_index - s.gdn_ord0) * gdn_state_floats(g);
+    s.gdn.state = STRATA_GDN_FLAT(s) + (size_t) (gdn_index - s.gdn_ord0) * gdn_state_floats(g);
     s.gdn.conv_state = s.gdn.state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
 }
 
@@ -249,24 +284,27 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
                 return false;
             }
             if (cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+                cudaStreamDestroy(cs);
                 err = "session_capture: begin failed at layer " + std::to_string(l);
                 return false;
             }
             err.clear();
             // R0.9: `half` is 0 for every mode except the split capture, where it selects a prefix of the
             // stages so the mixer and the FFN-front-plus-router can be timed separately.
-            const bool ok = post
-                                ? block_layer_post(tables, g, l, s.k, s.moe, s.block, parts, (void*) cs, err)
-                                : block_layer_pre(tables, g, l, 0, 0, s.gdn, qst, s.qsa_bufs, s.moe, s.k,
-                                                  s.block, (void*) cs, err, s.db, s.ple.ready() ? &s.ple : nullptr,
-                                                  half, stage_prefix);
+            const bool ok = recorded(what, err, [&] {
+                return post ? block_layer_post(tables, g, l, s.k, s.moe, s.block, parts, (void*) cs, err)
+                            : block_layer_pre(tables, g, l, 0, 0, s.gdn, qst, s.qsa_bufs, s.moe, s.k,
+                                              s.block, (void*) cs, err, s.db, s.ple.ready() ? &s.ple : nullptr,
+                                              half, stage_prefix);
+            });
+            cudaGraph_t graph = nullptr;
+            const cudaError_t ce = cudaStreamEndCapture(cs, &graph);   // also when the layer was refused
+            cudaStreamDestroy(cs);
             if (!ok) {
+                if (graph) cudaGraphDestroy(graph);
                 err = "session_capture: " + std::string(what) + " layer " + std::to_string(l) + ": " + err;
                 return false;
             }
-            cudaGraph_t graph = nullptr;
-            const cudaError_t ce = cudaStreamEndCapture(cs, &graph);
-            cudaStreamDestroy(cs);
             if (ce != cudaSuccess) {
                 err = "session_capture: " + std::string(what) + " layer " + std::to_string(l) + ": " +
                       cudaGetErrorString(ce) + " (a synchronous call in the layer?)";
@@ -723,6 +761,10 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
                 return false;
             }
             if (rang) break;                             // rung, and the graph is still running: the overlap
+            if (std::chrono::steady_clock::now() - t_launch > std::chrono::seconds(20)) {
+                err = "session_loop: timed out waiting for layer " + std::to_string(l);
+                return false;
+            }
             STRATA_SPIN_PAUSE();
         }
         if (mid_graph) ++gr.rings_mid_graph;
@@ -823,7 +865,7 @@ bool session_token(const WeightTable& tables, const ModelGeometry& g, int64_t po
         // shared scratch at the right slice before each call.  Sharing one state across 36 layers would make
         // every layer start from the previous layer's recurrence, which produces a perfectly finite answer.
         if (!is_qsa_layer(g, l)) {
-            s.gdn.state = s.gdn_state + (size_t) gdn_index * gdn_state_floats(g);
+            s.gdn.state = STRATA_GDN_FLAT(s) + (size_t) gdn_index * gdn_state_floats(g);
             s.gdn.conv_state = s.gdn.state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
             ++gdn_index;
         }
@@ -891,25 +933,32 @@ bool session_capture_token(const WeightTable& tables, const ModelGeometry& g, Se
         const bool qsa = is_qsa_layer(g, l);
         QsaState& qst = qsa ? s.qsa_states[qsa_index] : s.qsa_states[0];
         err.clear();
-        ok = block_layer_pre(tables, g, l, 0, 0, s.gdn, qst, s.qsa_bufs, s.moe, s.k, s.block, (void*) cs, err, s.db,
-                             s.ple.ready() ? &s.ple : nullptr);
-        if (!ok) { err = "session_capture_token: pre layer " + std::to_string(l) + ": " + err; break; }
-        if (hits != nullptr) {
-            // After the ring (and the shared expert): the GPU's experts run while the CPU computes the misses.
-            strata::kernels::moe_hit_select(s.moe.ids, hits->d_res + l * hits->n_expert, (int) s.k,
-                                            (int) hits->n_expert, hits->d_slot, hits->d_dst, hits->d_count, (void*) cs);
-            strata::kernels::quantize_q8_0_scaled(s.block.mixed, hits->x_q8, hits->x_scale, g.n_embd, (void*) cs);
-            strata::kernels::moe_hit_grouped_s2_dev(hits->cache_base, hits->d_slot, hits->d_dst, hits->d_count, s.k,
-                                                    hits->blob, hits->x_q8, hits->scratch, hits->hit_out, (void*) cs,
-                                                    hits->x_scale);
-        }
-        strata::kernels::doorbell_wait(s.db->d_flag, s.db->d_seq, (void*) cs);
-        // A kernel, not a memcpy node: a copy-engine node splits the WDDM submission (measured 67 flushes/token).
-        strata::kernels::copy_from_mapped(parts_dev, y_dev, (int64_t) (parts_bytes / sizeof(float)), (void*) cs);
-        if (hits != nullptr)
-            strata::kernels::moe_hit_add(parts_dev, hits->hit_out, hits->d_dst, hits->d_count, s.k, g.n_embd, (void*) cs);
-        ok = block_layer_post(tables, g, l, s.k, s.moe, s.block, parts_dev, (void*) cs, err);
-        if (!ok) { err = "session_capture_token: post layer " + std::to_string(l) + ": " + err; break; }
+        ok = recorded("session_capture_token", err, [&] {
+            if (!block_layer_pre(tables, g, l, 0, 0, s.gdn, qst, s.qsa_bufs, s.moe, s.k, s.block, (void*) cs, err, s.db,
+                                 s.ple.ready() ? &s.ple : nullptr)) {
+                err = "session_capture_token: pre layer " + std::to_string(l) + ": " + err;
+                return false;
+            }
+            if (hits != nullptr) {
+                // After the ring (and the shared expert): the GPU's experts run while the CPU computes the misses.
+                strata::kernels::moe_hit_select(s.moe.ids, hits->d_res + l * hits->n_expert, (int) s.k,
+                                                (int) hits->n_expert, hits->d_slot, hits->d_dst, hits->d_count, (void*) cs);
+                strata::kernels::quantize_q8_0_scaled(s.block.mixed, hits->x_q8, hits->x_scale, g.n_embd, (void*) cs);
+                strata::kernels::moe_hit_grouped_s2_dev(hits->cache_base, hits->d_slot, hits->d_dst, hits->d_count, s.k,
+                                                        hits->blob, hits->x_q8, hits->scratch, hits->hit_out, (void*) cs,
+                                                        hits->x_scale);
+            }
+            strata::kernels::doorbell_wait(s.db->d_flag, s.db->d_seq, (void*) cs);
+            // A kernel, not a memcpy node: a copy-engine node splits the WDDM submission (measured 67 flushes/token).
+            strata::kernels::copy_from_mapped(parts_dev, y_dev, (int64_t) (parts_bytes / sizeof(float)), (void*) cs);
+            if (hits != nullptr)
+                strata::kernels::moe_hit_add(parts_dev, hits->hit_out, hits->d_dst, hits->d_count, s.k, g.n_embd, (void*) cs);
+            if (!block_layer_post(tables, g, l, s.k, s.moe, s.block, parts_dev, (void*) cs, err)) {
+                err = "session_capture_token: post layer " + std::to_string(l) + ": " + err;
+                return false;
+            }
+            return true;
+        });
         if (qsa) ++qsa_index;
     }
     cudaGraph_t graph = nullptr;
@@ -974,6 +1023,11 @@ bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, Se
             }
             if (now - t0 > std::chrono::seconds(20)) {
                 err = "session_run_token: timed out waiting for layer " + std::to_string(l);
+                while (cudaStreamQuery(cs) == cudaErrorNotReady && Clock::now() - now < std::chrono::seconds(5)) {   // no kernel left waiting for a flag
+                    *flag = *seq;
+                    _mm_sfence();
+                    STRATA_SPIN_PAUSE();
+                }
                 return false;
             }
         }

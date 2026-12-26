@@ -48,6 +48,11 @@ def runner(spawned: list) -> Runner:
 
 
 class EngineBeforeModel(unittest.TestCase):
+    def setUp(self):
+        feed = mock.patch.dict(os.environ, {"STRATA_UPDATE_FEED": "http://127.0.0.1:9/feed"})      # a source is named; without one: test_release_source
+        feed.start()
+        self.addCleanup(feed.stop)
+
     def run_ensure(self, statuses: list[dict], events: list[dict], code: int = 0):
         """ensure_engine() with a fake `strata update` and a sequence of engine reports. Returns (spawn count, the error or None)."""
         spawns, err, _r = self.run_ensure_runner(statuses, events, code)
@@ -102,7 +107,7 @@ class EngineBeforeModel(unittest.TestCase):
         self.assertIsNone(err)
         self.assertTrue(r.engine_problem.startswith("no graphics card that Strata can use was found"))
         text = r.events[-1].text
-        self.assertIn("Strata needs an NVIDIA or AMD graphics card", text)
+        self.assertIn("Strata needs an AMD Radeon graphics card", text)
         self.assertNotIn("--feed", text)
         self.assertNotIn("<address>", text)
         self.assertNotIn("--feed", no_engine_final(r.engine_problem))

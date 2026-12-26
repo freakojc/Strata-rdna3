@@ -21,6 +21,7 @@
 // selection, native indexer) and a profile-filled VRAM expert tier with its residency table on the device.
 #pragma once
 
+#include "strata/core/batch_fail.hpp"
 #include "strata/kernels/verify_kernels.hpp"   // [claude 12-15] W16: kVerifyMaxT sizes the per-row arrays
 #include <cstdio>
 
@@ -120,6 +121,12 @@ public:
     bool run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out, std::string& err);
     /// Diagnostics: row `t` of the last window's head logits (n_vocab floats) to the host. Valid after run().
     bool copy_logits(int t, float* host) const;
+#if __has_include("strata/core/geometry_selected.hpp")
+    /// [claude 12-22] row t's logits over the vocabulary rows EVERY window computes on the head card, for digests: with the TP head
+    /// split a greedy window writes rows of [0, row0) packed at row0 floats each (a sampled one whole rows), and copy_logits reads
+    /// whole rows - another row's or an earlier window's values.  Returns the count copied (0: failed).
+    int64_t copy_fresh_logits(int t, float* host) const;
+#endif
     int64_t vocab() const { return next_ ? next_->vocab() : n_vocab_; }
     /// #879 GUARD: the first row of the last finished window (run, run_slot_rows, batch_poll, pl_finish) whose head
     /// logits held a NaN or an infinity, else -1; nonfinite_pos() is that row's position.  Every window graph
@@ -255,6 +262,12 @@ public:
     // Greedy only, no drafts (MTP) in a batch window.  `init_slots` once after `init` (S <= max_t); a layer
     // split's stages each get their own sessions, and run_slots/commit_slots continue into the next stage.
     bool init_slots(const std::vector<SessionState*>& slots, std::string& err);
+#if __has_include("strata/core/geometry_selected.hpp")
+    /// [claude 12-22] --vision: the slots' own position table on this card (mrope.hpp, int32 [cells][3]), slot b's cells from off[b] on.  The batch
+    /// windows and their commits read it; everything else keeps the request's.  One table for all let an image request turn the positions of every
+    /// stream beside it, and the next text request its own.  Before the first batch window.
+    void set_slot_rope(const int32_t* tab, std::vector<int64_t> off) { slot_rope_tab_ = tab; slot_rope0_ = std::move(off); }
+#endif
     int n_slots() const { return (int) slots_.size(); }
     /// One batch window over slots [0, S): tokens[s] at positions pos[s]; out[s] = the greedy pick after it.
     bool run_slots(int S, const int32_t* tokens, const int64_t* pos, PoolMultiFn pool, void* user, int32_t* out,
@@ -268,7 +281,13 @@ public:
                           int32_t* out, std::string& err);
 #endif
     bool run_slot_rows(const int* rows, int S, const int32_t* tokens, const int64_t* pos, PoolMultiFn pool, void* user,
-                       int32_t* out, std::string& err);
+                       int32_t* out, std::string& err, bool concurrent_read = false);
+#if __has_include("strata/core/geometry_selected.hpp")
+    /// [claude 12-24] of the last run_slot_rows / run_slot_rows_tp that returned false (batch_fail.hpp), and with BatchFail::slot whose row it was
+    BatchFail batch_fail() const { return bf_; }
+    int batch_fail_slot() const { return bf_slot_; }
+    bool gpu_released() const { return released_.load(); }   ///< the waits of a window that hung were let go: this verifier runs no more
+#endif
     /// Keep every row of the last batch window.
     bool commit_slots(std::string& err);
     /// Commit an accepted prefix in each contiguous slot group of the last window. `keep` has
@@ -276,6 +295,19 @@ public:
     bool commit_slot_prefixes(const int* keep, std::string& err);
     /// --batch-mtp: slot rotation makes many row layouts, so bound the captured batch graph pairs (LRU). 0 = unbounded.
     void set_batch_graph_limit(size_t n) { batch_graph_limit_ = n; }
+#if __has_include("strata/core/geometry_selected.hpp")
+    uint64_t made_tapes = 0, made_graphs = 0;   ///< batch layouts recorded as a list of launches / captured as a HIP graph so far (statistics)
+    bool batch_deep() const { return b_deep_; }
+#endif
+#if __has_include("strata/core/geometry_selected.hpp")
+    /// [claude 12-22] VRAM the captured window graphs leave free: below it the least recently used batch layouts go before a new one is made.  They
+    /// used to go only when an allocation had failed: a card with many mixed requests ended with 12 MiB, and the next allocation is anybody's.
+    /// [claude 12-23] How many layouts are kept is a number (64, least recently used first) and their room is set aside before the K/V pool is filled:
+    /// 54 layouts took less than 124 MiB of a card, 2.3 MiB each.  With a floor of 768 MiB a full card kept ONE and captured again and again.
+    static constexpr size_t kBatchGraphs = 64;
+    static constexpr uint64_t kBatchGraphsBytes = kBatchGraphs * (3ull << 20);
+    static constexpr uint64_t kGraphFloorBytes = 128ull << 20;
+#endif
 
     // ---- The stages of a layer split as a PIPELINE.  A batch window over the slot GROUP
     // [base, base + S) is launched on ONE stage with its commit right behind it on the stage's stream (a batch window
@@ -301,6 +333,16 @@ public:
         if (slot >= 0 && slot < (int) slot_sp_.size()) slot_sp_[(size_t) slot] = sp;
         if (next_) next_->set_slot_sampling(slot, sp);
     }
+#if __has_include("strata/core/geometry_selected.hpp")
+    /// [claude 12-22] a slot's penalty histories: `h` tokens a row at that stride, one row per window row of the slot (penalty_rows: row j follows
+    /// the slot's earlier rows of the window), on the last stage's device.  Null / 0: no penalties.  Set at admission; the caller uploads the
+    /// rows before every window.  A logit bias comes with the slot's SamplerParams (its own device vector).
+    void set_slot_history(int slot, const int32_t* rows, int h) {
+        if (slot_hist_.size() < slot_sp_.size()) slot_hist_.resize(slot_sp_.size());
+        if (slot >= 0 && slot < (int) slot_hist_.size()) slot_hist_[(size_t) slot] = SlotHist{h > 0 ? rows : nullptr, rows != nullptr ? h : 0};
+        if (next_) next_->set_slot_history(slot, rows, h);
+    }
+#endif
     const int32_t* batch_out() const { return b_out_; }
     bool last_stage() const { return g_ != nullptr && (tp_ ? tp_head_ : le_ == g_->n_layers); }
 
@@ -427,6 +469,10 @@ public:
     /// Token t's residual after the last layer, (hc, n_embd) on the device, valid until the next `run`.
     const float* final_R(int t) const;
     const float* final_R_all() const { return next_ ? next_->final_R_all() : R_; }
+    /// This card's own residual rows and the stream its windows write them on (final_R_all() forwards to the head card; the cards of a
+    /// tensor-parallel pair hold the same rows)
+    const float* own_R_all() const { return R_; }
+    cudaStream_t own_stream() const { return cs_; }
     /// DFlash2 (before init): keep the tensor of these target layers for every row of each window in a device buffer,
     /// tap_dev() = [max_t][n_taps][n_embd] floats, valid until the next window.  `block_input` (--draft-tap block-input, upstream
     /// bd90b8c52): each id names the block input of the layer after it (after the hyper-connection mix and per-stream norm, before
@@ -515,11 +561,30 @@ private:
     bool serve_rings(int T, PoolMultiFn pool, void* user, bool do_ple, const uint32_t* ple_rows, Verifier* ple_peer,
                      std::string& err);
     // batch windows (see init_slots)
+#if __has_include("strata/core/geometry_selected.hpp")
+    const int32_t* slot_rope_tab_ = nullptr;
+    std::vector<int64_t> slot_rope0_;
+    int64_t rope0(int b) const { return slot_rope_tab_ != nullptr && (size_t) b < slot_rope0_.size() ? slot_rope0_[(size_t) b] : 0; }
+#endif
     std::vector<SessionState*> slots_;
     bool batch_rec_ = false;               ///< record_window is capturing a batch window
+#if __has_include("strata/core/geometry_selected.hpp")
+    bool b_deep_ = false;                  ///< [claude 12-22] the batch window has a row at or past kTopkSmallCells (set by stage_batch; part of bkey)
+    uint64_t b_facts_ = 0;                 ///< [claude 12-24] what the capture reads of the rows' slot states besides their positions (window_facts.hpp; part of bkey)
+    bool b_fit_ = false;                   ///< [claude 12-24] every row of the batch window fits the selection width: the selection is 0, 1, 2, ..., no scores needed (part of bkey)
+    int fit_sel_from_ = -1, fit_sel_to_ = -1;   ///< the rows whose identity selection this capture has already launched (one a window, not one a layer)
+#endif
     int row_base_ = 0;                     ///< ... its hand-off rows start here (a pipeline group's own rows)
     int brow_[strata::kernels::kVerifyMaxT] = {};                     ///< ... and row t is slot brow_[t]
     bool last_batch_ = false;              ///< the last run was a batch window (set_plan_slot: one group)
+#if __has_include("strata/core/geometry_selected.hpp")
+    std::map<std::vector<int>, bool> lazy_bm_;   ///< [claude 12-24] layouts whose graph leaves recurrence updates pending (kernels/cuda/gdn_lazy.cuh)
+    std::vector<std::weak_ptr<SessionState::GdnLazy>> lazy_seen_;   ///< [claude 12-24] the slots whose updates went onto this verifier's stream
+    bool ple_later_ = false;   ///< [claude 12-24] stage_batch keeps the n-gram rows (pl_ple_rows_), the caller reads the table after the launch
+    bool rec_lazy_ = false;
+    std::map<std::vector<int>, bool> lazy_multi_bm_;   ///< [claude 12-24] of those, the windows with drafts (gdn_step_lazy_multi_kernel)
+    bool rec_lazy_multi_ = false;
+#endif
     std::map<std::vector<int>, cudaGraphExec_t> exec_bm_, commit_bm_;   ///< full row layout avoids slot-ID collisions
     std::map<std::vector<int>, uint64_t> bm_used_;   ///< last use of each captured layout (LRU)
     uint64_t bm_tick_ = 0;
@@ -530,6 +595,10 @@ private:
         k.push_back(ar_off_ ? 1 : 0);
 #if __has_include("strata/core/geometry_selected.hpp")
         k.push_back(tp_ && hs_avail_ && hs_mode_ ? 1 : 0);   // [claude 12-15] a TP batch window's head mode (run_slot_rows_tp)
+        k.push_back(b_deep_ ? 1 : 0);   // [claude 12-22] a row past the small top-k kernel's reach
+        k.push_back(b_fit_ ? 1 : 0);
+        k.push_back((int) (uint32_t) b_facts_);
+        k.push_back((int) (uint32_t) (b_facts_ >> 32));
 #endif
         return k;
     }
@@ -558,6 +627,16 @@ private:
     std::chrono::steady_clock::time_point ext_checked_{};   ///< batch_poll's last check with external serving
     int32_t b_out_[strata::kernels::kVerifyMaxT] = {};
     std::vector<strata::kernels::SamplerParams> slot_sp_;
+#if __has_include("strata/core/geometry_selected.hpp")
+    struct SlotHist { const int32_t* rows = nullptr; int h = 0; };
+    std::vector<SlotHist> slot_hist_;      ///< per slot: the penalty histories of its rows in the next window (set_slot_history)
+    /// the row's pick is drawn by the host-launched sampler (sample_rows), as a solo window's is: sampled, penalties or a bias
+    bool slot_draws(int b) const {
+        const strata::kernels::SamplerParams& sp = slot_sp_[(size_t) b];
+        return !(sp.greedy || sp.temperature <= 0.0f) || sp.logit_bias != nullptr ||
+               ((size_t) b < slot_hist_.size() && slot_hist_[(size_t) b].h > 0);
+    }
+#endif
     bool sample_rows(int S, std::string& err);   ///< the sampled slots' rows of the last batch window
     int32_t* h_commitb_ = nullptr; int32_t* m_commitb_ = nullptr;   // per slot [1, 0, pos, -1 ..], stride 2 + max_t
     int32_t* commitb_ = nullptr;
@@ -593,6 +672,14 @@ private:
     std::vector<uint32_t> pl_ple_rows_;   ///< the window's PLE rows (T x PLE_N_HEADS), gathered when layer 0 is served
     bool capture_commit_batch(const int* rows, int S, int hbase, std::string& err);
     bool stage_batch(const int* rows, int S, int hbase, const int32_t* tokens, const int64_t* pos, std::string& err);
+#if __has_include("strata/core/geometry_selected.hpp")
+    /// [claude 12-24] stage_batch's first half: the checks and the layout's graphs.  Changes nothing a later window reads, so a pair does it on both
+    /// cards before either stages (b_prepared_: stage_batch need not again)
+    bool prepare_batch(const int* rows, int S, int hbase, const int64_t* pos, std::string& err);
+    bool b_prepared_ = false;
+    BatchFail bf_ = BatchFail::none;
+    int bf_slot_ = -1;
+#endif
     strata::kernels::SamplerParams sampling_ = [] {
         strata::kernels::SamplerParams s;
         s.greedy = true;
@@ -623,12 +710,18 @@ private:
     OwnDispatch* od_ = nullptr;   ///< [claude] q4aql: the window's own-packet dispatch (own_dispatch.hpp); null until used, ~Verifier deletes it
 #endif
     bool launch_pending() const { return launcher_ != nullptr && launcher_->pending(); }
-    cudaError_t launch_window(cudaGraphExec_t graph, cudaGraphExec_t then = nullptr);
+    cudaError_t launch_window(cudaGraphExec_t graph, cudaGraphExec_t then = nullptr, bool force_worker = false);
     cudaError_t window_query();
     cudaError_t window_launched();
     cudaError_t window_sync();                       ///< window_launched, then cudaStreamSynchronize(cs_)
+    /// The end of a window whose layers are all served: window_sync, but one that does not end within gpu_stall_s() is given up (its waits, and the
+    /// other card's, are let go).  False: `err` says what happened, after `who`.
+    bool window_end(const char* who, std::string& err, Verifier* other = nullptr);
     cudaError_t stream_op(std::function<cudaError_t()> fn);   ///< a cs_ operation behind a pending launch (its thread)
     cudaError_t commit_launch(cudaGraphExec_t graph);         ///< stream_op(the commit graph)
+#if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_USE_HIP) && !defined(_WIN32)
+    cudaError_t commit_exec(cudaGraphExec_t graph);   ///< [claude 12-24] a batch commit as own packets
+#endif
     bool all_resident_ = false;           ///< 100% of experts in [lb_, le_) resident in VRAM: zero-doorbell graph
     /// #871: the zero-doorbell graph plans from the device residency table alone, so it is only right while every
     /// expert of the stage is in VRAM.  A prompt loan, a VRAM shrink or an adaptive swap marks some -1 for a while:
@@ -670,6 +763,9 @@ private:
     bool copy_used_ = false;
     bool capture_commit(std::string& err);
     bool record_window(int T, cudaStream_t cs, std::string& err);
+#if __has_include("strata/core/geometry_selected.hpp")
+    bool record_window_body(int T, cudaStream_t cs, std::string& err);
+#endif
     // #649: STRATA_VERIFY_TRACE=1 - a host event ring (trace_ev) and GPU breadcrumbs: the profiler's stamp points,
     // per layer and token group, written to mapped memory (null when the trace is off)
     void trace_ev(const char* what, int64_t step, int64_t layer, int64_t aux) const;

@@ -151,6 +151,10 @@ public:
     /// Before `load`: the round/step graphs get the forcing kernel (a no-op while its token is -1), and the drafter's
     /// stream the highest priority (STRATA_MTP_PRIORITY=0: the default priority).
     void set_force_capture(bool on) { force_on_ = on; }
+#if __has_include("strata/core/geometry_selected.hpp")
+    /// [claude 12-24] before `load`: the weights and the draft head only (MtpBatch runs them): no K/V, no round buffers, no solo drafts
+    void set_weights_only(bool on) { weights_only_ = on; }
+#endif
     /// The rows the next round reads (null: the bound `window_R`), copied into the bound buffer before the round.
     void set_source_R(const float* rows) { src_R_ = rows; }
     /// Capture the round graphs for T = 1..max_t and every step graph now (a capture syncs the drafter's stream).
@@ -189,6 +193,10 @@ public:
     }
 
 private:
+#if __has_include("strata/core/geometry_selected.hpp")
+    friend class MtpBatch;       // [claude 12-24] mtp_batch.hpp: the same weights for many streams
+    friend struct MtpBatchTest;
+#endif
     bool record_forward(int T, int step_row0, cudaStream_t cs, std::string& err);
     /// The layer's front for T rows at step rows [row0, +T): the embedding, the fc projections, the attention
     /// hyper-connection read (R_, inj_, mixed_) and the K/V appended.
@@ -201,7 +209,8 @@ private:
     bool capture_prefill_dev(int T, std::string& err);   ///< E-4: without the mapped staging (inputs copied on device)
     bool capture_round(int T, bool coupled, std::string& err);
     bool capture_step(int j, bool coupled, std::string& err);
-    cudaGraphExec_t step_exec_[9] = {};
+    static constexpr int kMaxRows = 8;                  ///< the graph arrays below hold one graph per row count 1..8 (load() refuses more)
+    cudaGraphExec_t step_exec_[kMaxRows + 1] = {};
     // coupled draft sampling: its own round/step graphs (the argmax ones stay as they were), the request's
     // parameters and the penalty ring (mapped staging + device copies), the split scratch, token id -> subset index
     bool setup_coupled(std::string& err);
@@ -228,6 +237,9 @@ private:
     int device_ = -1;   ///< the device `load` ran on: the public calls switch to it (layer split)
     int max_drafts_ = 1 << 30;
     bool hnorm_stream_ = false;
+#if __has_include("strata/core/geometry_selected.hpp")
+    bool weights_only_ = false;
+#endif
     bool q4_ = false, q4_head_ = false;
     uint8_t* dense4_ = nullptr;              ///< --mtp-q4: Q4_0 copies of the Q8_0 tensors
     /// [claude] STRATA_MTP_GR_R8=1: int8 + fp16-scale images of the three hyper-connections' down / up projections (the
@@ -282,6 +294,7 @@ private:
     bool capture_all(int T, int max_steps, bool coupled, std::string& err);
     bool record_round_graph(int T, bool coupled, std::string& err);
     bool record_step_graph(int j, bool coupled, std::string& err);
+    void record_over();
 
     struct Tensor { std::string name, kind; int64_t rows = 0, cols = 0; uint64_t off = 0, bytes = 0; };
     std::vector<Tensor> tensors_;

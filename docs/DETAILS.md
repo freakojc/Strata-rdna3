@@ -543,10 +543,9 @@ What the first start installs: in this folder `.venv/`, `engine/` and `third_par
 elsewhere) finds them and sets itself up the same way. The place is remembered per user (`%APPDATA%\Strata\settings.json`,
 `~/.config/strata/settings.json`); `--data-dir` chooses another. Installs from before 0.1.16 are moved there by the next
 start (a rename on the same drive; files on another drive are used where they are).
-Python 3.12 if you have none (for your user account, no admin), a private Python environment, NVIDIA's CUDA libraries
-(from pip, ~0.4 GB), the ready-made Strata engine for RTX 20/30/40/50, the model and the MTP draft layer. If no
-ready-made engine fits your PC, it offers to install the build tools (Visual Studio Build Tools + CUDA Toolkit on
-Windows, `build-essential` + CUDA on Ubuntu) and compiles the engine for your GPU (asks first; 20-40 minutes once).
+Python 3.12 if you have none (for your user account, no admin), a private Python environment, the Strata engine (compiled on Linux for your
+AMD card, 10-20 minutes once; on Windows the one you built, [AMD_HIP.md](AMD_HIP.md#windows)), the model and the MTP draft layer.
+NVIDIA cards are not supported by Strata-rdna3.
 
 ---
 
@@ -1108,8 +1107,8 @@ print(r.choices[0].message.content)
   those origins call `/v1/*` from the browser (Open WebUI's direct connections, browser extensions); `["*"]` lets any
   page do it - only sensible with an API key. It never opens `/settings`, `/unload` or the MCP tools.
   `cors_origins` belongs to the engine's own server (`strata serve`, `./setup.sh`, port 8080 by default). The desktop
-  app answers browser pages on its own API address (the one under Serving, port 47831 or the next free one) and already allows pages of
-  any site there, so its "Allow browser origins" switch in the Expert parameters does nothing.
+  app answers browser pages on its own API address (the one under Serving, port 47831 or the next free one): with an API key set there,
+  pages of any site; without one, only pages on this computer, names in `STRATA_ALLOWED_HOSTS`, browser extensions and desktop apps. Its "Allow browser origins" switch in the Expert parameters does nothing.
 - **Host names (DNS rebinding).** A web page of another site can point its own name at `127.0.0.1` and then reach
   this server as if it were its own, so without an API key the server answers only requests whose `Host` is a name
   it knows (with a key the check is off: such a page cannot send the key, and tunnels and proxies that pass their
@@ -1763,6 +1762,10 @@ print(r.choices[0].message.content)
 ```
 
 **Anthropic API:** an `image` block with a `base64` (or `url`) source, as usual.
+
+An `http(s)` image URL is read only from a public address: one that leads to this computer or its network (directly, through a redirect or
+through its name) is refused, because any client could otherwise look around in there. For pictures on a server of your own, set
+`"image_url_private": true` in the run config or `STRATA_IMAGE_URL_PRIVATE=1`.
 
 JPEG, PNG, BMP, GIF, WebP, TIFF and AVIF work (the last ones are converted to PNG first; agents such as omp send
 WebP). Chat apps with image upload work the same way.

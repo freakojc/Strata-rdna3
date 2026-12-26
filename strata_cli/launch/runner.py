@@ -155,12 +155,12 @@ NO_ENGINE_NEXT = ("Update Strata (`strata update`) and run `strata launch` again
 
 STAGES = ("engine", "model", "config", "tune", "start", "access")
 
-NO_ENGINE_STEP = ("run `strata update` to get the newest engines and start again; if this stays, your graphics card is not one Strata supports yet, "
-                  "and the model files stay on this computer for when it is")
+NO_ENGINE_STEP = ("run ./setup.sh in the Strata folder: it compiles the engine for your AMD card and starts the model itself; "
+                  "the model files stay on this computer")
 
 #: no graphics card Strata can use at all (an Intel UHD/Iris only, an AMD APU-only laptop, a virtual machine, Windows on ARM)
 NO_GPU_PREFIX = "no graphics card that Strata can use was found"
-NO_GPU_STEP = ("Strata needs an NVIDIA or AMD graphics card, an Intel Arc card or an Apple Silicon Mac, and there is no CPU-only engine for this "
+NO_GPU_STEP = ("Strata needs an AMD Radeon graphics card, an Intel Arc card or an Apple Silicon Mac, and there is no CPU-only engine for this "
                 "computer. Run Strata on a computer that has one; the model files stay here")
 
 
@@ -555,6 +555,20 @@ class Runner:
                 self.emit("engine", f"Engine {eng['version']} ({eng['backend']}) is installed.", 100)
                 return
         feed = self.feed or os.environ.get("STRATA_UPDATE_FEED")
+        if not feed and not self._has_update_source(root or ec.components_dir()):
+            # Nothing is fetched from a source nobody chose: upstream's engine would take the place of this project's.
+            from strata_control import release_source
+            if stale:
+                self.notices.append(stale + " " + release_source.NO_RELEASES)
+                self.emit("engine", stale + " It is started as it is. " + release_source.NO_RELEASES, 100, level="warn")
+            elif report.get("backend") == "cuda":        # before the model is touched
+                raise LaunchError(release_source.NO_NVIDIA, "Nothing was downloaded.", 5)
+            elif report.get("backend") == "hip" and str(report.get("platform")).startswith("windows"):
+                raise LaunchError(release_source.NO_WINDOWS_ENGINE, "", 5)
+            else:
+                # a better reason first: no graphics card Strata knows, or a package here that is for another card
+                self.no_engine(self._no_engine_words(None, report, release_source.NO_RELEASES))
+            return
         if stale:
             self.emit("engine", stale + " Looking for a newer one…", 0, level="warn")
         else:
@@ -625,6 +639,15 @@ class Runner:
                               "Check your internet connection, or point Strata at an update source with --feed, then try again.", 6)
         self.emit("engine", "The engine is installed.", 100)
 
+    def _has_update_source(self, root: Path) -> bool:
+        import argparse
+        from strata_cli import update_cmd
+        from strata_control import release_source
+        try:
+            return bool(update_cmd._feed_source(argparse.Namespace(feed=None), root))
+        except release_source.NoReleases:
+            return False
+
     def needed_engine(self) -> tuple[int, ...] | None:
         """The oldest engine this model runs on, from setup.py's own tables (MIN_ENGINE for everything, GYRO_ENGINE for Gyro), or None."""
         try:
@@ -665,7 +688,7 @@ class Runner:
             raise LaunchError("Stopped. Nothing was downloaded.", "Install the engine first, or run this again and answer yes.", 130)
 
     @staticmethod
-    def _no_engine_words(last: object, report: dict) -> str:
+    def _no_engine_words(last: object, report: dict, otherwise: str = "There is no engine for this computer's graphics card in the update source.") -> str:
         """The one plain sentence for "no usable engine for this PC": the update's own note (the wrong-card-family line, or "the feed has no
         engine package for this PC"), else the engine report's plain notice. Never the raw list of reasons."""
         note = ""
@@ -684,7 +707,7 @@ class Runner:
                 pass
             return no_gpu_words(names)
         if not note or note.startswith("No engine for this PC was found"):
-            note = "There is no engine for this computer's graphics card in the update source."
+            note = otherwise
         return note
 
     # ---- 2. the model
@@ -1080,10 +1103,10 @@ class Runner:
         if cfg is None:
             raise LaunchError("The installer cannot set up this graphics card yet, and the files Strata would need to write the settings itself are not all there: "
                               + "; ".join(problems) + ".",
-                              "Use model files that were prepared on this computer already (folder + pack), or install on a computer with an NVIDIA or AMD card.", 5)
+                              "Use model files that were prepared on this computer already (folder + pack), or install on a computer with an AMD card.", 5)
         path = cat.root / f"strata-{tag}.json"
         adopt.write(path, cfg)
-        self.notices.append("The downloader built into this Terminal sets up NVIDIA and AMD cards only (Intel Arc cards have a separate installer), so Strata wrote the "
+        self.notices.append("The downloader built into this Terminal sets up AMD cards only (Intel Arc cards have a separate installer), so Strata wrote the "
                             f"run settings itself from the prepared model files already on this computer ({path.name}). Nothing was downloaded.")
         self.emit("model", f"Used your prepared model files and wrote the run settings ({path.name}); this card is not one the built-in downloader sets up.", 100, level="warn")
         return path
@@ -1560,7 +1583,7 @@ class Runner:
 
         def go() -> None:
             try:
-                box["r"] = runtime.start(name, wait=600)
+                box["r"] = runtime.start(name, wait=runtime.START_WAIT_MAX)
             except Exception as e:                           # noqa: BLE001
                 box["e"] = e
             finally:

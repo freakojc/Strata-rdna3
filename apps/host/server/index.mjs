@@ -9,6 +9,8 @@ import { saveSnapshot } from './snapshot.mjs';
 import { resolvePython, shellPrefix } from './python-resolver.mjs';
 import { chooseFolder, chooserUnavailable, typedFolder } from './folder-dialog.mjs';
 import { createLocalShare } from './local-share.mjs';
+import { guarded, keepRunning, streamFile } from './http-guard.mjs';
+import { createAppSession } from './app-session.mjs';
 import { createTaskService, validateTask } from './tasks.mjs';
 import { createAgentTaskRunner } from './agent/task-run.mjs';
 import { migrateSetup } from './setup.mjs';
@@ -32,7 +34,7 @@ import { findBrowser, findPlaywrightMcp } from './agent/browser-probe.mjs';
  */
 import http from 'node:http';
 import { homedir } from 'node:os';
-import { cpSync, createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -62,6 +64,7 @@ import { prepareOversized } from './oversize.mjs';
 import { createChatFolders, chatRootOf, openFile, resolveChatFile, previewFile, rawFile, createAttachments, withAttachments } from './chat-files.mjs';
 import { createLlmProxy, samplingFromExpert } from './agent/llm-shape.mjs';
 import { checkUpdates, checkComponentUpdates } from './updates.mjs';
+import { releaseSource } from './release-source.mjs';
 import { plainNoModel } from './no-model-text.mjs';
 import { createAppUi } from './app-ui.mjs';
 import { appVersionFrom, appVersionToShow } from './app-version.mjs';
@@ -931,14 +934,14 @@ await cloudflare.inspect();
 
 /* --------------------------------------------------------------- routing --- */
 
-const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
+const appSession = createAppSession({ port: PORT, bind: HOST });
+const server = http.createServer(guarded(async (req, res, url) => {
   const path = url.pathname;
   const method = req.method ?? 'GET';
 
-  res.setHeader('access-control-allow-origin', '*');
-  res.setHeader('access-control-allow-headers', 'content-type, authorization, x-api-key, x-strata-client');
-  res.setHeader('access-control-allow-methods', 'GET, POST, PATCH, DELETE, OPTIONS');
+  if (!appSession.hostAllowed(req, path)) return error(res, 403, 'This address is not one of this computer. Names you use on purpose go in STRATA_ALLOWED_HOSTS.');
+  // The inference API is for programs and pages of the person's choice (pagePermission); the host's own routes are for the app's page, which needs no permission here.
+  if (path.startsWith('/v1/') && !pagePermission(req, res)) return error(res, 403, OTHER_PAGE);
   if (method === 'OPTIONS') {
     res.writeHead(204);
     res.end();
@@ -946,11 +949,13 @@ const server = http.createServer(async (req, res) => {
   }
 
   try {
-    if (path.startsWith('/api/') && req.headers.origin) {
-      const origin = new URL(req.headers.origin);
-      if (!['localhost', '127.0.0.1', '[::1]'].includes(origin.hostname)) return error(res, 403, 'Open the local Strata app to use host controls.');
-    }
     if (path.startsWith('/api/')) {
+      const refusal = appSession.refusal(req, path, method);
+      if (refusal) {
+        if (refusal.renew) res.setHeader('x-strata-session', 'renew');
+        return error(res, refusal.status, refusal.message);
+      }
+      if (path === '/api/session' && method === 'GET') { res.writeHead(204, { 'set-cookie': appSession.cookie, 'cache-control': 'no-store' }); res.end(); return; }
       const modelOperation = !['GET', 'OPTIONS'].includes(method) && /^\/api\/(models|local-models|runtime|image-models|engine|native)(\/|$)/.test(path) && !['/api/runtime/plan', '/api/engine/validate', '/api/local-models/inspect'].includes(path);
       if (modelOperation) modelOperations++;
       try { return await api(req, res, path, method, url); }
@@ -962,10 +967,11 @@ const server = http.createServer(async (req, res) => {
     }
     return await staticFile(req, res, path);
   } catch (err) {
+    if (res.headersSent) throw err;     // the answer has begun: guarded() logs it and cuts the connection
     console.error('[strata]', err);
     error(res, 500, err.message ?? 'Internal error');
   }
-});
+}));
 
 async function api(req, res, path, method, url) {
   if(path==='/api/fonts'&&method==='GET')return json(res,200,await systemFonts());
@@ -1162,7 +1168,7 @@ async function api(req, res, path, method, url) {
     const found = forkTs.has(iid) ? (() => { const p = forkTs.image(iid, url.searchParams.get('path'), url.searchParams.get('version')); return p ? { path: p, type: imageTypeOf(p) } : null; })() : timeskip.image(iid, url.searchParams.get('path'), url.searchParams.get('version'));
     if (!found) return error(res, 404, 'No such picture in this Time-skip run.');
     res.writeHead(200, { 'content-type': found.type, 'cache-control': 'private, max-age=300', 'x-content-type-options': 'nosniff', 'content-security-policy': "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:" });
-    createReadStream(found.path).pipe(res);
+    streamFile(res, found.path);
     return;
   }
   if (path === '/api/timeskip/stop' && method === 'POST') {
@@ -1290,7 +1296,7 @@ async function api(req, res, path, method, url) {
   // Which window the person is using: the page shows "Quit Strata" in browser mode only.
   if (path === '/api/app/mode' && method === 'GET') return json(res, 200, appUi.state());
   if (path === '/api/app/quit' && method === 'POST') {
-    // A web page cannot send this header without the browser asking the host first, and the host refuses pages that are not local (above).
+    // A second look at a route that ends the app: a form or a link cannot send this header.
     if (!req.headers['x-strata-client']) return error(res, 403, 'Not allowed.');
     const verdict = appUi.quit();
     return verdict.ok ? json(res, verdict.status, { stopping: true }) : error(res, verdict.status, verdict.error);
@@ -1328,7 +1334,7 @@ async function api(req, res, path, method, url) {
 
   if (path === '/api/setup' && method === 'GET') return json(res, 200, setupState());
   if (path === '/api/updates/check' && method === 'GET' && control?.updateCheck) return json(res, 200, await checkComponentUpdates({ control, appUpdater, appVersion: process.env.STRATA_APP_VERSION || null }));
-  if (path === '/api/updates/check' && method === 'GET') return json(res, 200, await checkUpdates({ appVersion:appVersionToShow(setupState().app.version,native.state().version), engineVersion:native.state().available?(native.state().installed?.engine?.version??null):(await engine.config()).engine.version }));
+  if (path === '/api/updates/check' && method === 'GET') return json(res, 200, await checkUpdates({ releases:releaseSource(REPO_ROOT).releases_api,appVersion:appVersionToShow(setupState().app.version,native.state().version), engineVersion:native.state().available?(native.state().installed?.engine?.version??null):(await engine.config()).engine.version }));
 
   if (path === '/api/setup/step' && method === 'POST') {
     const body = await readBody(req);
@@ -1990,7 +1996,21 @@ async function api(req, res, path, method, url) {
 
 /* -------------------------------------------------- OpenAI-compatible API --- */
 
+const OTHER_PAGE = 'A web page of another site may use this API only when an API key is set. Create one under Serving, or add the site’s name to STRATA_ALLOWED_HOSTS.';
+/** Set what a browser needs to know; false when the page that sent the request may not use the model. */
+function pagePermission(req, res) {
+  const { allowed, cors } = appSession.inferenceOrigin(req, !!store.get().serving?.apiKey);
+  res.setHeader('vary', 'Origin');
+  if (cors) {
+    res.setHeader('access-control-allow-origin', cors);
+    res.setHeader('access-control-allow-headers', 'content-type, authorization, x-api-key, x-strata-client');
+    res.setHeader('access-control-allow-methods', 'GET, POST, OPTIONS');
+  }
+  return allowed;
+}
+
 async function openai(req, res, path, method) {
+  if (!pagePermission(req, res)) return error(res, 403, OTHER_PAGE);      // sharing and the tunnel come in here
   if (!serving.authorized(req)) return error(res, 401, 'Invalid API key');
   if(native.state().instances.length){
     if(path==='/v1/models'&&method==='GET')return json(res,200,{object:'list',data:native.state().instances.filter(i=>i.status==='ready').map(i=>({id:i.apiModelId,object:'model',owned_by:'strata',meta:{instanceId:i.id,gpus:i.gpus,label:i.label,aliases:i.aliases}}))});
@@ -2183,17 +2203,18 @@ async function staticFile(req, res, path) {
   const type = MIME[extname(file)] ?? 'application/octet-stream';
   const size=statSync(file).size;
   const headers={'content-type':type,'cache-control':file.endsWith('index.html')?'no-store':'public, max-age=3600','accept-ranges':'bytes'};
+  if(file.endsWith('index.html'))headers['set-cookie']=appSession.cookie;     // the app's page may use the host's own routes (app-session.mjs)
   if(req.headers.range) {
     const match=/^bytes=(\d*)-(\d*)$/.exec(req.headers.range);
     const start=match?.[1]?Number(match[1]):match?.[2]?Math.max(0,size-Number(match[2])):NaN;
     const end=match?.[1]&&match[2]?Math.min(size-1,Number(match[2])):size-1;
     if(!Number.isSafeInteger(start)||!Number.isSafeInteger(end)||start>end||start<0||start>=size){res.writeHead(416,{'content-range':`bytes */${size}`});res.end();return;}
     res.writeHead(206,{...headers,'content-range':`bytes ${start}-${end}/${size}`,'content-length':end-start+1});
-    if(req.method==='HEAD')res.end();else createReadStream(file,{start,end}).pipe(res);
+    if(req.method==='HEAD')res.end();else streamFile(res,file,{start,end});
     return;
   }
   res.writeHead(200,{...headers,'content-length':size});
-  if(req.method==='HEAD')res.end();else createReadStream(file).pipe(res);
+  if(req.method==='HEAD')res.end();else streamFile(res,file);
 }
 
 /* ------------------------------------------------------------------ start --- */
@@ -2205,6 +2226,7 @@ server.on('error', error => {
   process.exit(1);
 });
 server.listen(PORT, HOST, () => {
+  keepRunning();     // from here on people's answers depend on this process; before, a failed start must still end it
   if (process.send) process.send({ type: 'strata-ready', port: PORT });
   // Engines a lost owner left behind (an earlier crash, an older version): ended after a PID + start time + command-line check.
   if (control && process.env.STRATA_PACKAGED === '1') control.cleanup().catch(() => {});
@@ -2216,7 +2238,7 @@ const shutdown = async () => {
   clearInterval(taskTimer);tasks.close();
   const timeout=setTimeout(()=>process.exit(0),control?45000:10000);timeout.unref();   // stopping an engine through Control: drained (15 s), then ended; the shell's deadline is longer
   server.close();server.closeAllConnections?.();
-  await Promise.allSettled([localShare.stop(),cloudflare.stop(),native.close(),agent.close()]);
+  await Promise.allSettled([localShare.stop(),cloudflare.stop(),native.close(),agent.close(),supervisor.close()]);   // the last: a llama-server, a plain child that outlives this process on Linux and macOS
   process.exit(0);
 };
 // Every ordinary way of being told to stop takes the clean path: Ctrl+C, kill, the terminal closing (SIGHUP), Ctrl+Break.

@@ -45,6 +45,21 @@ SECOND_MODEL_SENTENCE = ("Running two models at the same time, one on each make 
                          "Strata runs one model at a time on the cards of one make.")
 
 
+def context_for(vram_gb: float) -> int:
+    """The recommended context for a card of this size, before the RAM rules: setup, `strata launch` and the MCP server's one rule.  The
+    size is rounded first, as every list shows it: an RX 7900 XT reports 19.98 GB and is a 20 GB card."""
+    gb = round(float(vram_gb or 0), 1)
+    return 32768 if gb < 14 else 65536 if gb < 20 else 131072
+
+
+def context_card_gb(cards: list[dict], vendor: str | None = None) -> float:
+    """The card that decides the context: of the cards a start uses (the recommended roles: Main and Helpers) the one with the least
+    memory, because each keeps its layers' conversation memory for the whole context.  0 when there is none."""
+    from strata_control import gpu_roles
+    roles = gpu_roles.recommend(cards, vendor)["roles"]
+    return min((float(c.get("vram_gb") or 0) for c in gpu_roles.rows(cards, vendor) if roles.get(gpu_roles._idx(c)) in ("main", "helper")), default=0.0)
+
+
 def vendor_of_backend(backend: str | None) -> str | None:
     return BACKEND_VENDOR.get(str(backend or "").lower())
 
@@ -56,7 +71,7 @@ def _vendor(card: dict) -> str | None:
 
 def pick_vendor(cards: list[dict], backend: str | None = None) -> str | None:
     """The make of card the engine drives: the installed (or detected) engine's, else the only make among the cards that count; with more
-    than one make, NVIDIA (the engine setup picks first), else the make of the card with the most memory. None: no card names a make."""
+    than one make, AMD (the cards this project is for), else the make of the card with the most memory. None: no card names a make."""
     named = vendor_of_backend(backend)
     if named:
         return named
@@ -64,8 +79,8 @@ def pick_vendor(cards: list[dict], backend: str | None = None) -> str | None:
     makes = {_vendor(c) for c in keep if _vendor(c)}
     if len(makes) <= 1:
         return next(iter(makes), None)
-    if "nvidia" in makes:
-        return "nvidia"
+    if "amd" in makes:
+        return "amd"
     return _vendor(keep[0])
 
 
@@ -92,7 +107,7 @@ def other_vendor_note(cards: list[dict], vendor: str | None) -> str | None:
     if not vendor:
         return None
     mine, others = for_vendor(usable_cards(cards)[0], vendor)
-    others = [c for c in others if _vendor(c) and not _shares_memory(c)]
+    others = [c for c in others if _vendor(c) not in (None, "nvidia") and not _shares_memory(c)]      # there is no NVIDIA build of this project
     if not others:
         return None
     best = max(others, key=lambda c: float(c.get("vram_gb") or 0))
@@ -225,7 +240,7 @@ def options(memory_gb: float, ram_gb: float | None, cards: list[dict], vendor: s
     vendor = vendor or pick_vendor(cards)
     mine, others = for_vendor(cards, vendor)
     keep, ignored = usable_cards(mine)
-    ignored = ignored + [{**c, "why_ignored": f"it needs the {VENDOR_NAME.get(_vendor(c), _vendor(c))} build of Strata, and this engine drives "
+    ignored = ignored + [{**c, "why_ignored": "NVIDIA cards are not supported" if _vendor(c) == "nvidia" else f"it needs the {VENDOR_NAME.get(_vendor(c), _vendor(c))} build of Strata, and this engine drives "
                                               f"{VENDOR_NAME.get(vendor, vendor)} cards"} for c in others]
     out: dict[str, Any] = {"options": [], "recommended": None, "ignored": ignored, "cards": len(keep), "vendor": vendor,
                            "other_vendor_note": other_vendor_note(cards, vendor)}

@@ -1,4 +1,5 @@
 // src/kernels/cuda/fused_gr.cu - see include/strata/kernels/fused_gr.hpp.
+#include "strata/kernels/launch_fail.hpp"
 #include "strata/core/emulate.hpp"
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/sm120_series.hpp"
@@ -2221,9 +2222,32 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
         bool q8 = q8w && a[0].q8_cnt != nullptr;
         for (int t = 0; t < n_tok; ++t) q8 = q8 && a[t].q8_mixed != nullptr;
         for (int t = 0; t < n_tok; ++t) { b[t] = a[t]; b[t].q8_mixed = q8 ? a[t].q8_mixed : nullptr; b[t].q8_cnt = nullptr; }
-        if (n_tok <= 16 && stamp_buf == nullptr && rdna_gr_enabled() && a[0].q8_down == nullptr &&
-            rdna_gr_read_wide(b, n_tok, xn_scratch, stream))   // [claude 12-15] STRATA_GR_WIDE: one pass
+        // [claude 12-23] ... under the stage profiler too (it took two slices there: 16 rows read as 38 us for the 23 they cost): the one pass is
+        // the "down" stage, "up" is empty.  A read that is not taken leaves its first stamp to the slices, which write it again
+        if (stamp_buf != nullptr) gpu_stamp(stamp_buf, stamp_i0, stream);
+        if (n_tok <= 16 && rdna_gr_enabled() && a[0].q8_down == nullptr &&
+            rdna_gr_read_wide(b, n_tok, xn_scratch, stream)) {   // [claude 12-15] STRATA_GR_WIDE: one pass
+            if (stamp_buf != nullptr) gpu_stamp(stamp_buf, stamp_i0 + 1, stream);
             return q8 && rdna_gr_wide_q8();
+        }
+        // [claude 12-24] 17..32 rows in one launch, every weight read once (rdna_gr_once32; STRATA_GR_ONCE32=0: the two launches below)
+        if (n_tok > 16 && rdna_gr_enabled() && a[0].q8_down == nullptr && rdna_gr_read_once32(b, n_tok, stream)) {
+            if (stamp_buf != nullptr) gpu_stamp(stamp_buf, stamp_i0 + 1, stream);
+            return q8 && rdna_gr_wide_q8();
+        }
+        gr_receive_settle(stream);   // [claude 12-24] (not taken in by the reads above)
+        // [claude 12-23] 18..32 rows in two of the one-launch reads (9..16 rows each) instead of 3-4 slices of 8: each row's read as before
+        static const bool wide2 = [] { const char* v = std::getenv("STRATA_GR_WIDE2"); return !(v && v[0] == '0'); }();
+        if (wide2 && n_tok >= 18 && n_tok <= 32 && rdna_gr_enabled() && a[0].q8_down == nullptr) {
+            const int n0 = n_tok >= 25 ? 16 : (n_tok + 1) / 2;
+            if (rdna_gr_read_wide(b, n0, xn_scratch, stream)) {
+                const bool w0 = rdna_gr_wide_q8();
+                if (rdna_gr_read_wide(b + n0, n_tok - n0, xn_scratch + (size_t) n0 * (size_t) D, stream)) {
+                    if (stamp_buf != nullptr) gpu_stamp(stamp_buf, stamp_i0 + 1, stream);
+                    return q8 && w0 && rdna_gr_wide_q8();
+                }
+            }
+        }
         for (int t = 0; t < n_tok; ++t) b[t].q8_mixed = nullptr;
         for (int t0 = 0; t0 < n_tok; t0 += kFusedGrMaxT) {
             const int nt = n_tok - t0 < kFusedGrMaxT ? n_tok - t0 : kFusedGrMaxT;
@@ -2231,10 +2255,22 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
         }
         return false;
     }
+    if (gr_receive_pending() && n_tok >= 1 && xn_scratch != nullptr && rdna_gr_enabled() && a[0].q8_down == nullptr) {   // [claude 12-24] a narrow window whose
+        // sum is still coming: the one-launch read takes it in (its count is an argument)
+        FusedGrArgs b[kFusedGrMaxT];
+        bool q8 = a[0].q8_cnt != nullptr;
+        for (int t = 0; t < n_tok; ++t) q8 = q8 && a[t].q8_mixed != nullptr;
+        for (int t = 0; t < n_tok; ++t) { b[t] = a[t]; b[t].q8_mixed = q8 ? a[t].q8_mixed : nullptr; b[t].q8_cnt = nullptr; }
+        if (stamp_buf != nullptr) gpu_stamp(stamp_buf, stamp_i0, stream);
+        if (rdna_gr_read_wide(b, n_tok, xn_scratch, stream)) {
+            if (stamp_buf != nullptr) gpu_stamp(stamp_buf, stamp_i0 + 1, stream);
+            return q8 && rdna_gr_wide_q8();
+        }
+    }
+    gr_receive_settle(stream);
 #endif
     if (n_tok < 1 || n_tok > kFusedGrMaxT || xn_scratch == nullptr) {
-        std::fprintf(stderr, "fused_gr_read_multi: invalid arguments\n");
-        std::exit(1);
+        strata::kernels::launch_failed("fused_gr_read_multi: invalid arguments\n");
     }
     GrMulti m;
     for (int t = 0; t < n_tok; ++t) {
@@ -2244,8 +2280,7 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
             (x.apply && (!x.bo_prev || !x.inj_prev || !x.R_out)) || x.w_down != a[0].w_down || x.w_up != a[0].w_up ||
             x.w_inject != a[0].w_inject || x.w_norm != a[0].w_norm || x.q8_down != a[0].q8_down ||
             x.q8_up != a[0].q8_up || x.q8_inject != a[0].q8_inject) {
-            std::fprintf(stderr, "fused_gr_read_multi: invalid arguments for token %d\n", t);
-            std::exit(1);
+            strata::kernels::launch_failed("fused_gr_read_multi: invalid arguments for token %d\n", t);
         }
     }
     // S26 STRATA_QFUSE: every token needs its q8_1 destination and token 0 the counters; otherwise none is written
@@ -2260,8 +2295,7 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
         rdna_gr_read_multi(m.a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0);   // m.a: q8_mixed set only when all are
         const cudaError_t er = cudaGetLastError();
         if (er != cudaSuccess) {
-            std::fprintf(stderr, "rdna_gr_read_multi: %s\n", cudaGetErrorString(er));
-            std::exit(1);
+            strata::kernels::launch_failed("rdna_gr_read_multi: %s\n", cudaGetErrorString(er));
         }
         return q8;   // false: the caller quantizes
     }
@@ -2269,8 +2303,7 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
         launch_q8(m, xn_scratch, st, stamp_buf, stamp_i0);   // S23 experiment: STRATA_HC_Q8=1
         const cudaError_t eq = cudaGetLastError();
         if (eq != cudaSuccess) {
-            std::fprintf(stderr, "fused_gr_read_multi q8: %s\n", cudaGetErrorString(eq));
-            std::exit(1);
+            strata::kernels::launch_failed("fused_gr_read_multi q8: %s\n", cudaGetErrorString(eq));
         }
         return q8;
     }
@@ -2340,8 +2373,7 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
         else gr_up_v3_kernel<1, kFusedGrMaxT, false><<<UPM_BLOCKS, THREADS, 0, st>>>(m, part, ssg);
         const cudaError_t e3 = cudaGetLastError();
         if (e3 != cudaSuccess) {
-            std::fprintf(stderr, "fused_gr_read_multi v3: %s\n", cudaGetErrorString(e3));
-            std::exit(1);
+            strata::kernels::launch_failed("fused_gr_read_multi v3: %s\n", cudaGetErrorString(e3));
         }
         return false;   // the v3 read: no q8_1 (the caller quantizes)
     }
@@ -2364,8 +2396,7 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
         else gr_up_multi_kernel<<<UPM_BLOCKS, THREADS, 0, st>>>(m);
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) {
-            std::fprintf(stderr, "fused_gr_read_multi: %s\n", cudaGetErrorString(e));
-            std::exit(1);
+            strata::kernels::launch_failed("fused_gr_read_multi: %s\n", cudaGetErrorString(e));
         }
         return false;   // the gfx906 STRATA_GR_SPLIT read: no q8_1 (the caller quantizes), like the v3 path above
     }
@@ -2374,8 +2405,7 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
     launch_multi(m, fused_gr_variant(), st, stamp_buf, stamp_i0);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "fused_gr_read_multi: %s\n", cudaGetErrorString(e));
-        std::exit(1);
+        strata::kernels::launch_failed("fused_gr_read_multi: %s\n", cudaGetErrorString(e));
     }
     return q8;
 }
@@ -2424,8 +2454,7 @@ void fused_gr_read(const FusedGrArgs& a, void* stream) {
     if (!a.R || !a.w_norm || !a.w_down || !a.w_up || !a.lo || !a.rs || !a.mixed ||
         (a.w_inject && !a.inject_out) || (a.apply && (!a.bo_prev || !a.inj_prev || !a.R_out)) ||
         (a.apply && a.inj_prev == a.inject_out)) {
-        std::fprintf(stderr, "fused_gr_read: invalid arguments\n");
-        std::exit(1);
+        strata::kernels::launch_failed("fused_gr_read: invalid arguments\n");
     }
     cudaStream_t st = (cudaStream_t) stream;
     if (a.s_down != nullptr) {   // STRATA_HC_REQ8
@@ -2437,8 +2466,7 @@ void fused_gr_read(const FusedGrArgs& a, void* stream) {
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "fused_gr_read: %s\n", cudaGetErrorString(e));
-        std::exit(1);
+        strata::kernels::launch_failed("fused_gr_read: %s\n", cudaGetErrorString(e));
     }
 }
 
@@ -3079,6 +3107,9 @@ bool fused_gr_read_persist(const FusedGrArgs* a, int n_tok, void* stream) {
     if (a[0].q8_down != nullptr || a[0].q8_up != nullptr) return false;    // STRATA_HC_Q8: the default read
     for (int t = 0; t < n_tok; ++t)
         if (a[t].q8_mixed != nullptr) return false;                         // STRATA_QFUSE: the default read
+#if __has_include("strata/core/geometry_selected.hpp")
+    gr_receive_settle(stream);
+#endif
     hcp::launch(a, n_tok, st, (cudaStream_t) stream, hcp::kTicksRun);
     return true;
 }
