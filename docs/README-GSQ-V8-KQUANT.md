@@ -362,3 +362,38 @@ the drafter's own Q4_K/Q6_K weights, not the layout; use the q8_0 pack, or re-pa
 
 **Prefill**: 2.8-3.3k tok/s at 16K in this session with both exes (the 12-27 morning run measured 6.4-6.8k), because the expert cache held
 more slots then (7,094 vs 6,186-6,481). On this 24 GB card 16K prefill is very sensitive to the resident slot count - quote the slot count with it.
+
+## 17. Q4 dflash pack fix, fixed 348K/512K windows, kv-grow verdict (2026-12-27)
+
+**Converter bug**: `_tools/dflash2_gguf_pack.py` wrote `taps` as a Python list (`[19,_23,_27,_31,_35]`); the engine parses the
+value as comma-separated layer numbers, the drafter read the wrong taps and acceptance fell from 74 % to 20-39 %. With the list
+fixed (`19,23,27,31,35`), a pack rebuilt from `dflash-Qwen4-35B-A3B-Q4_K_M.gguf` (539 MB) matches the radixark q8_0 pack within
+7 % per tensor (normal Q4_K loss) and acceptance is back to **72-79 %**.
+
+**Q4-pack spec sweep** (frozen Qwen4-v2 prompts, 256 tokens, greedy, 3 trials):
+
+| spec | 4K decode code / English | 16K decode code / English | acceptance |
+|---|---:|---:|---:|
+| 2 | 121-135 / 118-143 | 132-143 / 143-147 | 73-77 % |
+| **7** | **179-191 / 176-209** | **192-209 / 221-231** | 72-79 % |
+| 8 | 166-197 / 171-203 | 200-204 / 214-241 | 66-77 % |
+
+Spec 7 is the pick and is what the shipped configs use.
+
+**kv-grow stays unusable on Windows**: `--expert-cache auto --kv-grow --vram-reserve-mib 800 --yarn-orig-ctx 1048576` with
+`STRATA_HIP_VMM=1` still ends in `0xC0000005` inside `amdhip64_7.dll` within 5 s at a 512K window (ROCm 10.2 for Windows has no
+`hipMemCreate/hipMemMap`). Nothing in either repository offers a Windows path around it; the guard stays on.
+
+**300K fill on fixed windows** (DFlash2 spec 7, `--expert-cache auto --mmap-experts`, prefill 6144, 256 output tokens):
+
+| window | expert slots | prompt | prefill | TTFT | decode code | decode Chinese |
+|---|---:|---|---:|---:|---:|---:|
+| 348K (356,352) | 5,929 | code 294,556 tok | 4,861.9 | 60.6 s | 57.4 (144/225) | — |
+| 348K | 5,929 | Chinese 300,790 tok | 4,830.9 | 62.3 s | — | 90.8 (159/245) |
+| 512K (524,288) | 4,862 | code 294,556 tok | 4,048.3 | 72.8 s | 46.6 (129/218) | — |
+| 512K | 4,862 | Chinese 300,790 tok | 4,117.2 | 73.1 s | — | 65.4 (151/253) |
+
+- The 512K window gives up 1,067 expert slots to the larger K/V: prefill -17 %, decode -18 % against 348K.
+- At 300K fill Chinese decodes faster than code (higher draft acceptance), the reverse of short contexts.
+- Configs `configs\strata-gsq-kq-f76-ud-q4-k-m-{348k,512k}.json`, launchers `run\gsq-v8-kq-f76a0980\run-GSQ-KQF76-UD-Q4_K_M-{348K,512K}.bat`.
+- The old 0.1.76 backups of 300K/512K used `--kv-grow`; on this machine that path needs a VMM the ROCm 10.2 runtime lacks, so fixed windows are the only option.
