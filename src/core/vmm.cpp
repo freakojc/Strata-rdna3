@@ -210,6 +210,13 @@ const Api& api() {
     std::call_once(once, [] {
         const char* off = std::getenv("STRATA_HIP_VMM");
         if (off != nullptr && off[0] == '0') return;
+#if defined(_WIN32)
+        // [win] the Windows HIP runtime reports hipDeviceAttributeVirtualMemoryManagementSupported and then faults inside
+        // amdhip64 (0xC0000005) at the first hipMemAddressReserve / hipMemCreate - before any error can be returned, so the
+        // engine cannot fall back.  The elastic K/V stays off there (--kv-grow prints why); STRATA_HIP_VMM=1 forces the
+        // attempt for a runtime that fixes it.
+        if (off == nullptr || off[0] != '1') return;
+#endif
         if (hipGetDevice(&a.dev) != hipSuccess) { (void) hipGetLastError(); return; }
         int vmm = 0;
         if (hipDeviceGetAttribute(&vmm, hipDeviceAttributeVirtualMemoryManagementSupported, a.dev) != hipSuccess || !vmm) {

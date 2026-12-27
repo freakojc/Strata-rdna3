@@ -6846,7 +6846,14 @@ int main(int argc, char** argv) {
 #endif
             if (asked && !on)
                 std::fprintf(stderr, "strata generate: --kv-grow is off (one GPU, a profile, the whole K/V in VRAM, "
-                                     "every expert in RAM, no --batch, --vram-elastic or --peer-device)\n");
+                                     "every expert in RAM, no --batch, --vram-elastic or --peer-device%s)\n",
+#if defined(_WIN32)
+                                     // [win] no usable HIP virtual memory on Windows (vmm.cpp: the runtime faults there)
+                                     "; Windows: the HIP runtime has no usable virtual memory, the K/V is fixed - set the window with --max-context"
+#else
+                                     ""
+#endif
+                                     );
             if (bounded_elastic && !on) {
                 std::fprintf(stderr, "bounded elastic: unsupported device or mode; refusing to fall back\n");
                 return 1;

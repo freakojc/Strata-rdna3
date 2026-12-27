@@ -287,3 +287,33 @@ DFlash2 草稿：`_tools\dflash2_gguf_pack.py` 把 `F:\AI\LLM\Qwen4-35B-A3B-UD-Q
 - **Decode 只到约一半**：最好的是 MTP spec 4，code 182–184、English 162–165（上游的 52% / 67%）。原因是 Windows WDDM 下 24 GB 卡只能驻留约 7,000–7,900 / 10,240 个专家（命中率 97%，每 token 仍约 10 次 CPU miss）；强开 `--expert-cache 10240` 虽能全驻留，但没有空间留给 prompt 路径（prefill 875、decode 52）。上游在 Linux 用 `--kv-grow` 短提示时全部专家驻留。
 - **DFlash2 在本引擎/Windows 上不如 MTP**：接受率 8–31%（MTP 66–87%），解码 77–91；换用原 radixark q8_0 pack 结果相同。
 - Windows 上 UD-Q4_K_M 的实用选择：**MTP spec 4**，prefill 6144（均衡）或 8192（prefill 更快）。配置 `configs\strata-gsq-kq-f76-ud-q4-k-m-{128k,256k}.json`，启动器 `run\gsq-v8-kq-f76a0980\run-GSQ-KQF76-UD-Q4_K_M-{128K,256K}.bat`。
+
+## 15. Windows 上 `--kv-grow` 为什么不能用（2026-12-27 已加护栏）
+
+**结论**：不是参数写错，而是 Windows 的 HIP 运行时没有可用的虚拟内存管理。引擎的弹性 K/V 依赖
+`hipMemAddressReserve` / `hipMemCreate` / `hipMemMap` / `hipMemSetAccess`，`amdhip64_7.dll` 在第一次调用时直接
+`0xC0000005`（访问冲突），不给返回码，引擎无法回退。
+
+按发现顺序有三层：
+
+1. V8 模板 env 里写着 `STRATA_KV_GROW=0`，环境变量优先于命令行，`--kv-grow` 被静默关闭（引擎不打印任何提示）。
+2. 我们的配置全部是 `--expert-cache 0`（全驻留、无 VMM 专家缓存），而 kv-grow 的条件要求 `expert_cache != 0`。
+3. 两项都放开后加载即崩：`0xC0000005`，栈在 `amdhip64_7.dll`（HIP VMM 路径），日志只有 11 行。
+
+**对照验证**：同一配置加 `STRATA_HIP_VMM=0` 后正常启动并打印 `--kv-grow is off (...)`，说明崩溃来自 VMM 路径，不是参数组合。
+
+**代码根因**：`src/core/vmm.cpp` 的 `api()` 只用 `hipDeviceAttributeVirtualMemoryManagementSupported` 判断可用性。
+ROCm 10.2 在 Windows 上把该属性报成“支持”，引擎于是继续调用 VMM API 并崩溃；Linux（KFD）路径正常。
+
+**两个仓库的现状**：上游 `docs/DETAILS.md` 只写“--kv-grow requires virtual memory management, `STRATA_HIP_VMM=0`
+turns it off”，没有任何 Windows 说明；上游与 kv-grow 相关的 issue（#35、#36 SIGSEGV parking；#48 `hipMemCreate`
+out of memory）全是 Linux gfx1100。V8 仓库只有 `config.template.json` 里的 `"STRATA_KV_GROW": "0"`，没有 Windows 解法。
+
+**本分支修复**：`src/core/vmm.cpp` 在 `_WIN32` 下默认拒绝 VMM（仅 `STRATA_HIP_VMM=1` 显式强制才尝试）；
+`src/program/generate.cpp` 的 "off" 提示补上 Windows 原因。重编后实测：`--kv-grow` + `--expert-cache auto` +
+去掉 `STRATA_KV_GROW=0` → 打印
+`--kv-grow is off (...; Windows: the HIP runtime has no usable virtual memory, the K/V is fixed - set the window with --max-context)`
+并正常启动（exit 0），不再崩溃。旧 exe 备份为 `engines\gsq-v8-kq-f76a0980\strata.exe.pre-kvgrow.bak`。
+
+**Windows 上的实际做法**：继续用固定窗口分档（128K / 256K / 512K 配置），短上下文用 `--expert-cache 0` 全驻留；
+如果将来 ROCm for Windows 支持了 VMM，设 `STRATA_HIP_VMM=1` 再试 `--kv-grow`。

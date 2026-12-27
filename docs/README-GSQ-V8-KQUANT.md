@@ -291,3 +291,39 @@ Upstream v2.0.0, 1 GPU UD-Q4_K_M (DFlash2 spec 8, conf 0.35, `--prefill 8192 --m
 - **Decode reaches about half**: best is MTP spec 4, code 182-184 / English 162-165 (52 % / 67 % of upstream). Under Windows WDDM the 24 GB card holds only about 7,000-7,900 of 10,240 experts (hit rate 97 %, about 10 CPU misses per token); forcing all 10,240 slots fits but leaves no room for the prompt path (prefill 875, decode 52). Upstream keeps all experts resident at short prompts on Linux with `--kv-grow`.
 - **DFlash2 is slower than MTP on this build**: acceptance 8-31 % against 66-87 % for MTP; decode 77-91. The radixark q8_0 pack behaves the same.
 - Practical choice for UD-Q4_K_M on Windows: **MTP spec 4**, prefill 6144 (balanced) or 8192 (faster prefill). Configs `configs\strata-gsq-kq-f76-ud-q4-k-m-{128k,256k}.json`, launchers `run\gsq-v8-kq-f76a0980\run-GSQ-KQF76-UD-Q4_K_M-{128K,256K}.bat`.
+
+## 15. `--kv-grow` on Windows: why it cannot run (guard added 2026-12-27)
+
+Short answer: the Windows HIP runtime has no usable virtual memory management. The elastic K/V needs
+`hipMemAddressReserve` / `hipMemCreate` / `hipMemMap` / `hipMemSetAccess`; `amdhip64_7.dll` raises `0xC0000005`
+(access violation) on the first call, with no error code, so the engine cannot fall back.
+
+Three layers, in the order they were found:
+
+1. `STRATA_KV_GROW=0` sits in the V8 env block, and an env value wins over the command line: `--kv-grow` was
+   silently ignored (the engine printed nothing).
+2. Our configs pass `--expert-cache 0` (all experts resident, no VMM expert cache), and kv-grow's condition list
+   requires `expert_cache != 0`.
+3. With both lifted, the load crashes: `0xC0000005`, stack inside `amdhip64_7.dll` (the HIP VMM path), 11 log lines.
+
+Confirmed by A/B: the same config with `STRATA_HIP_VMM=0` starts and prints `--kv-grow is off (...)`, so the crash
+is the VMM path, not the flag combination.
+
+Root cause in code: `src/core/vmm.cpp` `api()` decides availability from
+`hipDeviceAttributeVirtualMemoryManagementSupported` alone. ROCm 10.2 on Windows reports that attribute as
+supported, so the engine proceeds into the VMM calls and faults; the Linux (KFD) path is fine.
+
+Upstream and V8: `docs/DETAILS.md` only says "--kv-grow requires virtual memory management, `STRATA_HIP_VMM=0`
+turns it off" - nothing Windows-specific. The upstream kv-grow issues (#35, #36 SIGSEGV parking; #48
+`hipMemCreate` out of memory) are all Linux gfx1100. The V8 repo only carries `"STRATA_KV_GROW": "0"` in
+`config.template.json`; it has no Windows workaround.
+
+Fix in this branch: `src/core/vmm.cpp` refuses VMM on `_WIN32` unless `STRATA_HIP_VMM=1` forces an attempt, and
+`src/program/generate.cpp` names the Windows reason in the "off" line. Rebuilt and verified: `--kv-grow` with
+`--expert-cache auto` and no `STRATA_KV_GROW` env prints
+`--kv-grow is off (...; Windows: the HIP runtime has no usable virtual memory, the K/V is fixed - set the window
+with --max-context)` and starts normally (exit 0). The previous exe is kept as
+`engines\gsq-v8-kq-f76a0980\strata.exe.pre-kvgrow.bak`.
+
+What to do on Windows: keep the fixed-window tiers (128K / 256K / 512K configs) and `--expert-cache 0` for short
+contexts; if a future ROCm for Windows supports VMM, set `STRATA_HIP_VMM=1` and try `--kv-grow` again.
