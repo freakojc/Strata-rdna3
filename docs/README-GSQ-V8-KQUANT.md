@@ -327,3 +327,38 @@ with --max-context)` and starts normally (exit 0). The previous exe is kept as
 
 What to do on Windows: keep the fixed-window tiers (128K / 256K / 512K configs) and `--expert-cache 0` for short
 contexts; if a future ROCm for Windows supports VMM, set `STRATA_HIP_VMM=1` and try `--kv-grow` again.
+
+## 16. UD-Q4_K_M DFlash2 re-measured (2026-12-27, fixed engine)
+
+**The DFlash2 rows of the previous section were invalid**: the server's `strata_control/drafting.py` rewrites `--draft dflash2` back to MTP for
+any model that is not Flash-Next, so those rows were MTP at spec 2/4/8 (hence the 8-31 % acceptance). A config that really starts DFlash2 needs:
+
+```json
+"drafting": "dflash2",
+"draft_model": "<pack>",
+"dflash2": {"pack": "<pack>", "family": "qwen4", "tap": "block-input"},
+"user_args": ["--spec", "8", "--draft-conf", "0.35", "--draft-tap", "block-input"]
+```
+plus `--mtp-draft-vocab F:\Strata-data\dflash2\draft_vocab_full.bin` in `args` - without it the server takes the CJK subset (106,298 ids)
+and the draft head holds only 106,299 tokens (131,072 with the full file, the engine's cap). The log must show
+`strata serve: DFlash2 drafter on (...)` and `strata dflash2: ... drafter ... MiB of VRAM`.
+
+**Results** (frozen Qwen4-v2 prompts, 256 tokens, greedy, median of 3; pack = `qwen4-radixark\qwen4-35b-a3b-dflash2-q8_0.pack`):
+
+| variant | 4K decode code / English | 16K decode code / English | draft acceptance |
+|---|---:|---:|---:|
+| DFlash2 spec 2 | 128 / 139 | 143 / 149 | 74 / 77 % |
+| DFlash2 spec 4 | 169 / 180 | 188 / 201 | 75 / 76 % |
+| DFlash2 spec 6 | 178 / 198 | 192 / 208 | 72 / 70 % |
+| **DFlash2 spec 8** | 170 / 196 | **212 / 236** | 66 / 69 % |
+| MTP spec 4 (same session) | 148 / 162 | 164 / 170 | 75 / 70 % |
+
+- DFlash2 at spec 6/8 beats MTP spec 4 by 15-38 %, most at 16K; the shipped configs now use DFlash2 spec 8.
+- Upstream v2.0.0 claims 4K decode 349 code / 243 English: this machine reaches **49 % / 81 %** at spec 8, and close at 16K (212 / 236).
+
+**The Q4-spec dflash pack is not usable**: packing `dflash-Qwen4-35B-A3B-Q4_K_M.gguf` with `_tools\dflash2_gguf_pack.py` gives a pack whose
+index is identical to the q8_0 one (81 tensors, same shapes and dtypes) yet acceptance is only **20-39 %** and decode about 90. The loss is in
+the drafter's own Q4_K/Q6_K weights, not the layout; use the q8_0 pack, or re-pack from the official safetensors with `tools/dflash2_pack.py`.
+
+**Prefill**: 2.8-3.3k tok/s at 16K in this session with both exes (the 12-27 morning run measured 6.4-6.8k), because the expert cache held
+more slots then (7,094 vs 6,186-6,481). On this 24 GB card 16K prefill is very sensitive to the resident slot count - quote the slot count with it.

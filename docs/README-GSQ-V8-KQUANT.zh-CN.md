@@ -317,3 +317,38 @@ out of memory）全是 Linux gfx1100。V8 仓库只有 `config.template.json` �
 
 **Windows 上的实际做法**：继续用固定窗口分档（128K / 256K / 512K 配置），短上下文用 `--expert-cache 0` 全驻留；
 如果将来 ROCm for Windows 支持了 VMM，设 `STRATA_HIP_VMM=1` 再试 `--kv-grow`。
+
+## 16. UD-Q4_K_M 的 DFlash2 重测（2026-12-27，修复版引擎）
+
+**上一节的 DFlash2 行无效**：服务端 `strata_control/drafting.py` 对非 Flash-Next 模型会把 `--draft dflash2` 改回 MTP，
+所以那几行其实是 MTP 在 spec 2/4/8 下的结果（接受率 8–31% 也正说明这一点）。要让 DFlash2 真正生效，必须在配置里写：
+
+```json
+"drafting": "dflash2",
+"draft_model": "<pack>",
+"dflash2": {"pack": "<pack>", "family": "qwen4", "tap": "block-input"},
+"user_args": ["--spec", "8", "--draft-conf", "0.35", "--draft-tap", "block-input"]
+```
+并在 `args` 里加 `--mtp-draft-vocab F:\Strata-data\dflash2\draft_vocab_full.bin`：否则服务端默认用**中文子集**词表
+（106,298 个 id），draft head 只有 106,299 个 token（给了全表是 131,072，引擎上限）。日志应出现
+`strata serve: DFlash2 drafter on (...)` 与 `strata dflash2: ... drafter ... MiB of VRAM`。
+
+**结果**（冻结 Qwen4-v2 提示词，256 token，greedy，3 次中位；pack = `qwen4-radixark\qwen4-35b-a3b-dflash2-q8_0.pack`）：
+
+| 变体 | 4K 解码 code / 英文 | 16K 解码 code / 英文 | 草稿接受 |
+|---|---:|---:|---:|
+| DFlash2 spec 2 | 128 / 139 | 143 / 149 | 74 / 77 % |
+| DFlash2 spec 4 | 169 / 180 | 188 / 201 | 75 / 76 % |
+| DFlash2 spec 6 | 178 / 198 | 192 / 208 | 72 / 70 % |
+| **DFlash2 spec 8** | 170 / 196 | **212 / 236** | 66 / 69 % |
+| MTP spec 4（同会话标定） | 148 / 162 | 164 / 170 | 75 / 70 % |
+
+- DFlash2 spec 6/8 比 MTP spec 4 快 **15–38%**，16K 时最明显；正式配置已切到 DFlash2 spec 8（`strata-gsq-kq-f76-ud-q4-k-m-{128k,256k}.json`）。
+- 上游 v2.0.0 标称 4K 解码 code 349 / 英文 243：本机 spec 8 达 **49% / 81%**，16K 接近（212 / 236）。
+
+**Q4 规格 dflash 包不行**：把 `dflash-Qwen4-35B-A3B-Q4_K_M.gguf` 转成 pack（`_tools\dflash2_gguf_pack.py`）后，
+pack 索引与 q8_0 包完全一致（81 张量、形状/dtype 相同），但接受率只有 **20–39%**、解码约 90。结论是丢在 drafter
+自身的 Q4_K/Q6_K 权重上，不是布局问题；要用 DFlash2 请用 q8_0 pack（或从官方 safetensors 用 `tools/dflash2_pack.py` 重打）。
+
+**预填充**：本次会话两个 exe 都是 2.8–3.3k tok/s（16K 提示），而 12-27 早先测得 6.4–6.8k；差异来自当时专家槽位更多
+（7,094 对 6,186–6,481），不是本次改动。16K 预填充在这个 24 GB 卡上对驻留槽位数很敏感，报告时要带槽位数。
