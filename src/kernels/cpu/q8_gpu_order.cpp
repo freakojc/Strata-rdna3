@@ -398,6 +398,9 @@ void q8g_quant_h_blocks(const float* h, const float* hl, const float* hh, const 
 void q8g_quant_h(const float* h, const float* hl, const float* hh, const float* tt, void* dst, int n, const uint8_t* skip) {
     q8g_quant_h_blocks(h, hl, hh, tt, dst, 0, n / 32, skip);
 }
+#if defined(_WIN32)
+std::string q8g_load_table(const std::string& path, bool) { return "not on Windows: " + path; }   // (as with no table: the caller goes on without it)
+#else
 std::string q8g_load_table(const std::string& path, bool check_format) {
     if (g_tab.ready) return "";
 #if defined(_WIN32)
@@ -525,6 +528,7 @@ std::string q8g_load_table(const std::string& path, bool check_format) {
     return "";
 #endif
 }
+#endif
 bool q8g_table_ready() { return g_tab.ready; }
 static bool g_active = false;
 void q8g_set_active(bool on) { g_active = on && g_tab.ready; }

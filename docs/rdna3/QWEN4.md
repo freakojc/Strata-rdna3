@@ -25,14 +25,38 @@ Branches: `main` is the release, `dev` the newest code, not fully tested. Tested
 wheels `7.10.0a20251120` in the `.venv`), gfx1100 (RX 7900 XTX), rocWMMA headers at `1ab208f4`, AVX2 or AVX-512 CPUs.
 Windows builds are community-maintained (issue #25); other RDNA3 cards and ROCm versions are untested here.
 
+## One request at a time (v2.0.0)
+
+The numbers behind the chart in the [README](../../README.md#qwen4-35b-a3b), measured 2026-12-26.
+
+| tokens/s | UD-Q4_K_M 1 GPU | UD-Q4_K_M 2 GPUs | UD-Q8_K_XL 1 GPU | UD-Q8_K_XL 2 GPUs | UD-IQ4_XS 1 GPU | UD-IQ4_XS 2 GPUs | UD-IQ3_XXS 1 GPU | UD-IQ3_XXS 2 GPUs |
+|---|---|---|---|---|---|---|---|---|
+| Prefill 16K / 256K / ≈1M | 7,149 / 6,320 / 4,333 | 12,721 / 11,195 / 8,190 | 5,434 / 4,438 / 3,146 | 10,494 / 8,964 / 6,621 | 7,146 / 6,309 / 4,298 | 12,737 / 11,182 / 8,175 | 6,861 / 6,073 / 4,164 | 12,509 / 11,022 / 8,130 |
+| Decode, Python code, at 4K / 256K / ≈1M | 349 / 270 / 253 | 484 / 440 / 342 | 202 / 171 / 171 | 324 / 249 / 234 | 348 / 298 / 266 | 468 / 458 / 356 | 398 / 322 / 280 | 506 / 385 / 363 |
+| Decode, English, at 4K / 256K / ≈1M | 243 / 206 / 200 | 315 / 280 / 249 | 146 / 129 / 129 | 230 / 176 / 169 | 262 / 234 / 204 | 324 / 298 / 272 | 272 / 219 / 200 | 327 / 275 / 252 |
+| Time to first token, 4K / ≈1M prompt | 0.63 s / 242 s | 0.41 s / 128 s | 1.38 s / 334 s | 0.53 s / 159 s | 0.63 s / 244 s | 0.41 s / 129 s | 0.68 s / 252 s | 0.42 s / 129 s |
+
+How these were measured:
+- Release v2.0.0, one request at a time.
+- Median of 3 trials at every length.
+- 256 output tokens, temperature 0, no prompt cache.
+- Speculative drafting with DFlash2 (8 draft tokens) on 1 and 2 GPUs.
+- The standard [`benchmarks/`](../../benchmarks/README.md) context sweep, prompt set v2. All 672 trials return the 3 audit numbers.
+
+On 2 GPUs, UD-Q8_K_XL steps down between 128K and 192K. Above 128K its K/V no longer fits next to the BF16 weights and the experts, so some
+experts are read from RAM.
+
+On one GPU, UD-Q8_K_XL reads short prompts slowly: 821 tokens/s at 1K, rising to about 5,200 at 8K. The fix is planned.
+
 ## Qwen4-35B-A3B (UD-Q4_K_M) on one or two RX 7900 XTX, 1K to 1M tokens - 2026-12-11
 
 > [!NOTE]
 > **The long-context path is exact on one and two cards (`main`, 2026-12-10).** Replies are identical to the all-resident
 > path on the 46-prompt set (1 GPU and 2 GPUs, each also forced onto the streamed K/V path), needles 4/4 and long-document
-> QA 8/8. Known open issue: on a few long one-card runs (>~500K prompts) the host kernel reported a corrupted free page
-> (`Bad page state`); not reproduced since and still under investigation - on one card, prefer prompts under ~500K until
-> it is closed.
+> QA 8/8. On 2026-12-10 and 12-11 the host
+> kernel reported corrupted memory pages (`Bad page state`) around long one-card runs (prompts over ~500K). The cause was
+> never proven. It has not come back in more than 120 measured one-card runs of 512K and ≈1M since 12-14. If you see
+> `Bad page` in `dmesg`, please open an issue.
 
 <!-- Every number in this section comes from these files (localLLM production/results/):
      perf-20261211/sweeps-final/{1gpu,tp}-{english,code}/n*-r*.json (symlinks, see merge_final.sh and charts/NOTES.md): 1 GPU =
@@ -190,11 +214,29 @@ engine. On one XTX about 6,000 of the 10,240 experts fit in VRAM, so 1-GPU decod
 | One card: decode-time cache misses computed by the CPU pool (`STRATA_Q8_CPU_MISS`, default on for an all-Q8_0 pack; the CPU gets Q8_0 activation rows, the GPU kernel's rounding) | 1 GPU decode 86.7 -> ~125 tok/s (6 cells 4K - 128K, +40 - 47 %, every cell faster); 2 GPUs unchanged |
 | Two cards, past 225K: the streamed K/V's tables take expert slots (480 / 684 a card at 1M); a card that lost more than 64 (`STRATA_Q8_VIRT_MAX`) reads them through the host rings instead of over PCIe at their virtual slots | 2 GPU decode 512K code 155 -> 242, English 133 -> 190; 1M code 82 -> 236, English 84 -> 190 tok/s; 256K and below the same replies and speed |
 
+Q8_0 on one GPU fits only about 6K of its 10K experts, so the expert cache warms up over the first requests. The first-request
+numbers are included in the medians.
+
+**Reproducible Q8 on one GPU (since release claude-20261216b-main).** On one card, expert-cache misses are computed by the CPU,
+and which experts miss depends on timing. The CPU now computes those rows bitwise equal to the GPU's: the same summation order,
+the same Q8_1 rounding, and the GPU's own `v_exp_f32`. That instruction is not correctly rounded; it differs from the exact
+result by 1 ulp on 31,877,362 inputs. A table of those inputs is checked exhaustively against the card over all 2^32 values.
+So one-card Q8_0 / UD-Q8_K_XL replies are the same on every run and with any draft setting. Decode speed is unchanged.
+
+The table (159 MB) is made once per GPU architecture by [`tools/exp2tab`](../../tools/exp2tab/exp2tab.cpp), in 1-2 minutes on the card.
+It is written to `$XDG_CACHE_HOME/strata/exp2-<arch>.bin`, or `~/.cache/strata/...`; `STRATA_EXP2_TABLE` names another path.
+On first use the engine validates the table against every card and writes a stamp, so later starts check it in under 1 ms.
+Without the table the engine prints a warning and keeps the earlier, non-reproducible rows. `STRATA_Q8_GPU_ORDER=0` turns the
+feature off.
+
+Two cases are not reproducible yet:
+- 2-GPU Q8 above about 192K, where experts leave both cards; the fix is in progress.
+- 1-GPU UD-Q6_K_XL beyond short contexts.
 
 ## UD-Q8_K_XL (2026-12-14)
 
 unsloth's `UD-Q8_K_XL` (Q8_0 experts, BF16 dense and attention weights) replaced `Q8_0` as the 8-bit build here. The BF16 dense
-weights leave less VRAM for the K/V and the expert cache than `Q8_0`. Numbers are in the README table.
+weights leave less VRAM for the K/V and the expert cache than `Q8_0`. Numbers are in [One request at a time](#one-request-at-a-time-v200).
 
 | Change | Result |
 |---|---|
@@ -206,6 +248,15 @@ weights leave less VRAM for the K/V and the expert cache than `Q8_0`. Numbers ar
 
 unsloth's `UD-Q6_K_XL` (Q6_K experts, Q8_0 dense, 30 GB). KL divergence against BF16: 0.032 (wiki) / 0.022 (code), about
 `Q8_0`'s (0.030 / 0.021) at 18 % less size.
+
+Measured 2026-12-15, same sweep: 1 GPU on release claude-20261215a-main, 2 GPUs on claude-20261214d-main.
+
+| tokens/s | UD-Q6_K_XL 1 GPU | UD-Q6_K_XL 2 GPUs |
+|---|---|---|
+| Prefill 16K / 256K / ≈1M | 6,904 / 5,556 / 3,847 | 12,612 / 11,040 / 7,478 |
+| Decode, Python code, at 4K / 256K / ≈1M | 261 / 206 / 218 | 351 / 312 / 250 |
+| Decode, English, at 4K / 256K / ≈1M | 193 / 168 / 160 | 281 / 248 / 188 |
+| Time to first token, 4K / ≈1M prompt | 0.71 s / 273 s | 0.41 s / 141 s |
 
 | Change | Result |
 |---|---|
@@ -240,15 +291,15 @@ order give the same replies under any load.  Suffix drafts stay (copying a 4K-to
 `benchmarks/` context-sweep: `--warmups N` sends exactly N warm-up requests.  Without it the count follows the measured speed (until
 two agree within 5 %), and the engine learns across requests, so replies of two runs compare only with a fixed count.
 
-## Several requests at once
+## Concurrent requests
 
-Two cards, UD-Q4_K_M and UD-IQ4_XS, up to 16 requests at once, each with up to 256K tokens. (UD-Q8_K_XL follows in a later release.)
+Two cards, UD-Q4_K_M and UD-IQ4_XS, up to 16 concurrent requests, each with up to 256K tokens. (UD-Q8_K_XL follows in a later release.)
 
 **Run it.** [`docs/qwen4/strata-qwen4-parallel-tp.json`](../qwen4/strata-qwen4-parallel-tp.json) is the two-card config plus:
 
 | Option | What it does |
 |---|---|
-| `--batch 16` | up to 16 replies at once; more requests wait in the queue, none is refused |
+| `--batch 16` | up to 16 concurrent replies; more requests wait in the queue, none is refused |
 | `--batch-context 262144` | the longest conversation of one request |
 | `--batch-draft DIR` | a small draft layer for each reply when more than 4 run. Without it everything works, but 5 and more replies are slower |
 | `--schedule NAME` | who goes first; `balanced` is the default here ([BATCHING.md](../BATCHING.md#who-goes-first---schedule)) |
@@ -263,7 +314,7 @@ python tools/mtp_rt.py --gguf mtp-q4_0.gguf --out /models/qwen4-35b-a3b/mtp-batc
 
 **How fast.**
 
-| tokens/s, decode (with prompt reading) | 1 request | 2 at once | 3 at once | 4 at once | 8 at once | 16 at once |
+| tokens/s, decode (with prompt reading) | 1 request | 2 concurrent | 3 concurrent | 4 concurrent | 8 concurrent | 16 concurrent |
 |---|---|---|---|---|---|---|
 | UD-IQ4_XS, 1K prompts | 381 (349) | 548 (487) | 726 (630) | 840 (721) | 1,167 (967) | 1,497 (1,200) |
 | UD-IQ4_XS, 8K prompts | 370 (282) | 528 (365) | 706 (441) | 796 (474) | 1,117 (572) | 1,398 (644) |
@@ -274,9 +325,16 @@ python tools/mtp_rt.py --gguf mtp-q4_0.gguf --out /models/qwen4-35b-a3b/mtp-batc
 | UD-Q4_K_M, 32K prompts | 361 (163) | 485 (182) | 643 (199) | 686 (202) | 934 (219) | 1,171 (227) |
 | UD-Q4_K_M, 128K prompts | 356 (59) | 456 (57) | 532 (56) | 593 (56) | 617 (52) | 664 (50) |
 
-The same 16 different prompts at every point (15 with 3 at once; 8 code, 8 prose), up to 768 output tokens each, temperature 0, no prompt cache. Mean of 2 runs
-(3 for UD-Q4_K_M at 128K with 2 to 4 at once: decode there varies by up to 15 % from run to run). The prompts are 1.0K, 7.5K, 30K and 122K tokens long. Measured 2026-12-25/26, 2x RX 7900 XTX.
-To run replies to a fixed length as here, start the engine with `--eos-ids 999999999` and the server with `STRATA_BENCH_NO_EOS=1`. A request's own `ignore_eos: true` works too, but it bans the end tokens in every step and costs about 10 % of the decode speed at 16 at once (UD-Q4_K_M, 1K). Ordinary requests do not pay that.
+The same 16 different prompts at every point (15 with 3 concurrent; 8 code, 8 prose), up to 768 output tokens each, temperature 0, no prompt cache. Mean of 2 runs
+(3 for UD-Q4_K_M at 128K with 2 to 4 concurrent: decode there varies by up to 15 % from run to run). The prompts are 1.0K, 7.5K, 30K and 122K tokens long. Measured 2026-12-25/26, 2x RX 7900 XTX.
+Run the same test on your cards ([what it does](../../benchmarks/README.md#concurrency-concurrency-v1); `--lengths 1K --streams 1,4,16` is a short run):
+
+```bash
+PYTHONPATH=benchmarks python -m strata_benchmarks concurrency --config docs/qwen4/strata-qwen4-parallel-tp.json --out results/concurrency
+```
+
+It sends the same prompts as the runs above and computes the speeds the same way.
+To run replies to a fixed length yourself, start the engine with `--eos-ids 999999999` and the server with `STRATA_BENCH_NO_EOS=1`. A request's own `ignore_eos: true` works too, but it bans the end tokens in every step and costs about 10 % of the decode speed at 16 concurrent (UD-Q4_K_M, 1K). Ordinary requests do not pay that.
 Prompts are read one after another, not together. With long prompts most of the time is reading, so the number in brackets does not grow with more requests; at 128K it falls a little.
 
 **Against Radiance 2.13.0**, on one and the same second machine (2x RX 7900 XTX): our UD-IQ4_XS, its IQ4R-V4 with MTP. Mean of 6 alternating rounds, ours ahead in every round.
@@ -284,11 +342,11 @@ The two are different 4-bit formats; answer quality was not compared.
 
 | tokens/s, decode (with prompt reading) | Strata-rdna3 | Radiance |
 |---|---|---|
-| 1K prompts, 4 at once | 752 (621) | 656 (568) |
-| 1K prompts, 8 at once | 1,062 (836) | 969 (798) |
-| 1K prompts, 16 at once | 1,333 (1,008) | 1,248 (976) |
-| 8K prompts, 4 at once | 733 (417) | 587 (296) |
-| 8K prompts, 16 at once | 1,247 (524) | 990 (386) |
+| 1K prompts, 4 concurrent | 752 (621) | 656 (568) |
+| 1K prompts, 8 concurrent | 1,062 (836) | 969 (798) |
+| 1K prompts, 16 concurrent | 1,333 (1,008) | 1,248 (976) |
+| 8K prompts, 4 concurrent | 733 (417) | 587 (296) |
+| 8K prompts, 16 concurrent | 1,247 (524) | 990 (386) |
 
 **How it behaves.**
 - **One K/V pool for all requests.** Nothing is reserved per request: one 256K conversation or sixteen short ones use the same memory. When it is full, conversations

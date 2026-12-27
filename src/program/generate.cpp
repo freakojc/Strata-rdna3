@@ -3430,6 +3430,73 @@ int main(int argc, char** argv) {
 #endif
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
     prime_hw_queues();
+
+    // Experimental early peer access for dual RDNA3.
+    // Enable before loading weights and registering large arenas.
+    {
+        const char* early = std::getenv("STRATA_EARLY_P2P");
+
+        if (early && std::strcmp(early, "1") == 0) {
+            int count = 0;
+            int original = 0;
+
+            if (cudaGetDeviceCount(&count) == cudaSuccess &&
+                count == 2 &&
+                cudaGetDevice(&original) == cudaSuccess) {
+
+                for (int d = 0; d < 2; ++d) {
+                    const int peer = 1 - d;
+                    int can = 0;
+
+                    if (cudaDeviceCanAccessPeer(
+                            &can, d, peer) != cudaSuccess ||
+                        !can) {
+                        std::fprintf(stderr,
+                            "[EARLY P2P] GPU%d -> GPU%d unavailable\n",
+                            d, peer);
+                        (void) cudaGetLastError();
+                        continue;
+                    }
+
+                    if (cudaSetDevice(d) != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        continue;
+                    }
+
+                    const auto t0 =
+                        std::chrono::steady_clock::now();
+
+                    const cudaError_t e =
+                        cudaDeviceEnablePeerAccess(peer, 0);
+
+                    const double ms =
+                        std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t0
+                        ).count();
+
+                    std::fprintf(stderr,
+                        "[EARLY P2P] GPU%d -> GPU%d: "
+                        "%.3f ms, result=%d (%s)\n",
+                        d, peer, ms, (int)e,
+                        cudaGetErrorString(e));
+
+                    std::fflush(stderr);
+                    (void) cudaGetLastError();
+                }
+
+                if (cudaSetDevice(original) != cudaSuccess) {
+                    std::fprintf(stderr,
+                        "[EARLY P2P] Failed to restore device\n");
+                    (void) cudaGetLastError();
+                }
+            } else {
+                std::fprintf(stderr,
+                    "[EARLY P2P] Requires exactly two visible GPUs\n");
+                (void) cudaGetLastError();
+            }
+        }
+    }
+
 #endif
     Options o;
 #if __has_include("strata/core/geometry_selected.hpp")
@@ -3901,6 +3968,10 @@ int main(int argc, char** argv) {
 #endif
             strata::core::apply_arch_defaults(ad.gcnArchName, all_igpu, n_dev_all, o.tensor_parallel != 0);
 #if __has_include("strata/core/geometry_selected.hpp") && !defined(_WIN32)
+            // [claude 12-26] a pair for one request at a time: the registered expert arena.  Experts copied from the driver's memory (GTT) arrive later: UD-Q8_K_XL
+            // reads 128K in 12.2 s from GTT, 11.8 s from the registered arena.  With --batch GTT stays (no stops of both cards while the kernel compacts memory).
+            // STRATA_ARENA_GTT=1: GTT here too
+            if (o.tensor_parallel == 2 && o.batch <= 1) setenv("STRATA_ARENA_GTT", "0", 0);
             if (o.tensor_parallel == 2 && o.batch > 1) {
                 // [claude 12-25] several streams on a pair: what was measured and stress-tested is what everybody gets.  One K/V pool for all streams, one
                 // owner card per expert (a reply then does not depend on the VRAM that was free), the balanced plan.  STRATA_KV_POOL=0,
@@ -7290,7 +7361,8 @@ int main(int argc, char** argv) {
 #if __has_include("strata/core/geometry_selected.hpp")
     // [claude 12-15] --batch: the hc half-grid read is the default (STRATA_GR_HALF=0 turns it off; a value you set is kept).
     // Exact (byte-identical rows), +4-7% C2-C8; 30-min variable-width soak 0 stalls (TP C1-C8, 1 GPU C1-C4); gate46 Q4 46/46.
-    if (o.batch > 0) strata_setenv("STRATA_GR_HALF", "1", 0);
+    // [claude 12-26] one user too: replies byte-identical, a window 1.5-3 % shorter (IQ4, one card and two, 1K and 16K)
+    strata_setenv("STRATA_GR_HALF", "1", 0);   // [win] _putenv_s wrapper
 #endif
     {
         const char* v = std::getenv("STRATA_MS_SLOTS_ON_CACHE");
@@ -8927,7 +8999,103 @@ int main(int argc, char** argv) {
         }
         const auto fill_t0 = std::chrono::steady_clock::now();
         uint64_t fill_bytes = 0;
-        for (int64_t i = 0; i < want; ++i) {
+#if defined(STRATA_USE_HIP)
+        // Read immutable GGUF experts into two pinned buffers. Only the serving
+        // thread changes slot ownership or issues HIP calls. Fill one bank on
+        // the CPU while the legacy stream drains the previous one.
+        const char* boot_batch = std::getenv("STRATA_BOOT_BATCH");
+        if (boot_batch && std::atoi(boot_batch) == 1 && srcp == &src && src.gguf_mode() &&
+            !per_layer && !src.unbuffered() && !multi_gpu && want > 0) {
+            constexpr int64_t bank = 32;
+            constexpr int64_t threads = 4;
+            uint64_t stride = 0;
+            for (int64_t i = 0; i < want; ++i)
+                stride = std::max<uint64_t>(stride, src.blob_bytes(profile[(size_t)i].first));
+            struct Staging {
+                void* data = nullptr;
+                ~Staging() {
+                    if (data) {   // the uploads all go through the default stream (ExpertCache::fill_slot_queued)
+                        (void)cudaStreamSynchronize((cudaStream_t)0);
+                        (void)cudaFreeHost(data);
+                    }
+                }
+            } stage;
+            if (stride && stride <= (4u << 20) &&
+                cudaHostAlloc(&stage.data, (size_t)(2 * bank * stride), cudaHostAllocDefault) == cudaSuccess) {
+                std::fprintf(stderr, "strata generate: startup pipeline: %lld workers, %lld slots per bank\n",
+                             (long long)threads, (long long)bank);
+                bool full = false;   // no slot left: the fill ends there, as the blocking one does
+                for (int64_t at = 0; at < want && !full; at += bank) {
+                    int32_t slots[bank];
+                    int64_t count = std::min<int64_t>(bank, want - at);
+                    uint8_t* data = static_cast<uint8_t*>(stage.data) + (at % (2 * bank)) * stride;
+                    for (int64_t j = 0; j < count; ++j) {
+                        const auto& pair = profile[(size_t)(at + j)];
+                        const auto size = src.blob_bytes(pair.first);
+                        const int32_t slot = xcache.admit(pair.first, pair.second);
+                        if (slot == strata::core::kNotResident) {
+                            full = true;
+                            count = j;
+                            break;
+                        }
+                        if (slot < 0 || !size || size > xcache.slot_room(slot) ||
+                            size != (uint64_t)strata::kernels::cpu::expert_layout().blob_bytes(pair.first)) {
+                            std::fprintf(stderr, "strata: invalid startup slot at pair %lld\n", (long long)(at + j));
+                            return 1;
+                        }
+                        slots[j] = slot;
+                    }
+                    if (count == 0) break;
+                    auto copy = [&](int64_t worker) {   // (copy_blob does not throw: false on a failed read)
+                        for (int64_t j = worker; j < count; j += threads) {
+                            const auto& pair = profile[(size_t)(at + j)];
+                            if (!src.copy_blob(pair.first, pair.second, data + j * stride)) return false;
+                        }
+                        return true;
+                    };
+                    std::future<bool> jobs[threads - 1];
+                    for (int64_t w = 1; w < threads; ++w)
+                        jobs[w - 1] = std::async(std::launch::async, copy, w);
+                    bool ok = copy(0);
+                    for (auto& job : jobs) ok = job.get() && ok;
+                    // This wait must stay between the workers' copies and this bank's uploads: it ends the previous
+                    // bank's uploads, and that bank is the one the workers write next.
+                    if (!ok || !xcache.sync_queued(err)) {
+                        std::fprintf(stderr, "strata: startup batch %lld failed: %s\n", (long long)at, err.c_str());
+                        return 1;
+                    }
+                    for (int64_t j = 0; j < count; ++j) {
+                        const int64_t n = (int64_t)src.blob_bytes(profile[(size_t)(at + j)].first);
+                        if (!xcache.fill_slot_queued(slots[j], data + j * stride, err, n)) {
+                            std::fprintf(stderr, "strata: startup transfer failed: %s\n", err.c_str());
+                            return 1;
+                        }
+                        ++prefilled;
+                        fill_bytes += n;
+                    }
+                }
+                if (!xcache.sync_queued(err)) {
+                    std::fprintf(stderr, "strata: startup stream failed: %s\n", err.c_str());
+                    return 1;
+                }
+                // one slot of every bank and the last one are read back (slot 0 below, with the blocking fill's)
+                for (int64_t at = bank / 2; at < prefilled + bank; at += bank) {
+                    const int64_t check = std::min<int64_t>(at, prefilled - 1);
+                    if (check < 0) break;
+                    const auto& pair = profile[(size_t)check];
+                    if (!xcache.verify_slot(xcache.slot_of(pair.first, pair.second),
+                            src.blob_stable(pair.first, pair.second), err, (int64_t)src.blob_bytes(pair.first))) {
+                        std::fprintf(stderr, "strata: startup check failed: %s\n", err.c_str());
+                        return 1;
+                    }
+                }
+            } else {
+                (void)cudaGetLastError();
+                std::fprintf(stderr, "strata: no startup staging, using blocking profile fill\n");
+            }
+        }
+#endif
+        for (int64_t i = prefilled; i < want; ++i) {
             if (!per_layer && srcp == &src && src.unbuffered() && i % 64 == 0) {
                 if (ahead.valid()) ahead.get();
                 else read_batch(i);
@@ -17338,6 +17506,7 @@ int main(int argc, char** argv) {
                                      launch_blocking() ? "; CUDA_LAUNCH_BLOCKING=1 is set, and no verify window can "
                                                          "finish with it (#1341)" : "");
                         stall_report(stderr, p.ticks.load() - ticks_at);
+                        strata::core::end_within(20);
                         strata::core::release_gpu_waits(stderr);   // #267: no spin kernel outlives the process
                         std::fflush(stderr);
                         std::abort();
@@ -18872,6 +19041,7 @@ int main(int argc, char** argv) {
 #endif
             if (!hung) return;
             std::fflush(stdout);
+            strata::core::end_within(20);
             stall_report(stderr, 0);
             strata::core::release_gpu_waits(stderr);
             std::fprintf(stderr, "strata serve: a card hangs: the engine ends here so that the server starts it again\n");
@@ -22921,6 +23091,12 @@ int main(int argc, char** argv) {
             bool first_piece = true;
             int64_t yielded_at = -1;   // BYIELD: the read stopped here and its slot holds it
             int yielded_slot = -1;
+#if __has_include("strata/core/geometry_selected.hpp")
+            // #52: a read with the slots' memory lent to the expert cache (ms, not claimed) cannot copy its state into a slot: that memory
+            // holds experts.  The slot is kept here and written at the end of the request, once the loans are back and the slots claimed
+            bool yield_later = false;
+            BSlot yield_held;
+#endif
             // `BYIELD <slot>` (the server: a shorter request is waiting): at the next chunk boundary the part read so
             // far is copied into <slot> (this admission's own, or a free one the server reserved for a solo request),
             // the request ends with `YIELDED <slot> <tokens>` + DONE cancel, and the server sends it again later: it
@@ -23185,8 +23361,18 @@ int main(int argc, char** argv) {
 #if __has_include("strata/core/geometry_selected.hpp")
                     gap_mark("the read's last chunk");
 #endif
-                    if (can && copy_to_slot(ys, pre, ye)) {
+#if __has_include("strata/core/geometry_selected.hpp")
+                    const bool later = can && ms.on && !ms.claimed;
+#else
+                    const bool later = false;
+#endif
+                    if (can && (later || copy_to_slot(ys, pre, ye))) {
+#if __has_include("strata/core/geometry_selected.hpp")
+                        BSlot& sl = later ? yield_held : bs[(size_t) ys];
+                        yield_later = later;
+#else
                         BSlot& sl = bs[(size_t) ys];
+#endif
 #if __has_include("strata/core/geometry_selected.hpp") && defined(STRATA_HAVE_DFLASH2)
                         const bool df2_was = sl.df2_ok;   // [claude 12-15] copy_to_slot set it; the reset below must keep it
                         sl = BSlot{};
@@ -23211,7 +23397,7 @@ int main(int argc, char** argv) {
                         yielded_at = q;
                         yielded_slot = ys;
                         std::fprintf(stderr, "strata batch: the prompt read gives way at %lld of %lld tokens; slot %d "
-                                             "holds it (copied in %.1f ms)\n", (long long) q, (long long) n, ys,
+                                             "%s in %.1f ms)\n", (long long) q, (long long) n, ys, later ? "takes it when this request ends (noted" : "holds it (copied",
                                      std::chrono::duration<double, std::milli>(Clock::now() - ty).count());
 #if __has_include("strata/core/geometry_selected.hpp")
                         if (!window_between()) { err = "a batch window failed"; return true; }
@@ -26313,6 +26499,28 @@ int main(int argc, char** argv) {
             if (o.lookup_chain > 0)
                 std::snprintf(chain_txt, sizeof(chain_txt), " %lld %lld %lld %lld %lld", (long long) chain_ok,
                               (long long) chain_drafts, (long long) sfx_ok, (long long) sfx_drafts, (long long) dec_windows);
+#if __has_include("strata/core/geometry_selected.hpp")
+            if (yield_later) {   // #52: the loans are back (above): the slots take their memory from the experts, then the part read goes into its slot
+                const auto ty = Clock::now();
+                std::string ye;
+                adapt_quiesce();
+                late_apply(true);
+                BSlot& sl = bs[(size_t) yielded_slot];
+                if (cudaDeviceSynchronize() != cudaSuccess || !ms_claim()) {   // (as at BGEN: not the engine's end; that request says it if it lasts)
+                    sl.cached = false;
+                    std::fprintf(stderr, "strata batch: slot %d did not take the part read: the slot sessions could not take their cache slots\n", yielded_slot);
+                } else if (copy_to_slot(yielded_slot, yield_held.ids, ye)) {
+                    const bool df2_was = sl.df2_ok;   // (copy_to_slot set it)
+                    sl = std::move(yield_held);
+                    sl.df2_ok = df2_was;
+                    std::fprintf(stderr, "strata batch: slot %d holds the %lld tokens read (%.1f ms)\n", yielded_slot, (long long) yielded_at,
+                                 std::chrono::duration<double, std::milli>(Clock::now() - ty).count());
+                } else {   // the resend reads from the start
+                    sl.cached = false;
+                    std::fprintf(stderr, "strata batch: slot %d did not take the part read: %s\n", yielded_slot, ye.c_str());
+                }
+            }
+#endif
             if (yielded_at >= 0) std::printf("YIELDED %d %lld\n", yielded_slot, (long long) yielded_at);
             if (read_failed)   // todo 7: the request's one terminal line (the server: no DONE follows an ERR)
                 std::printf("ERR prompt read failed: %s\n", read_err.c_str());
@@ -27519,6 +27727,7 @@ int main(int argc, char** argv) {
                     if (now - since < std::chrono::seconds(limit)) continue;
                     std::fprintf(stderr, "strata generate: no progress for %d s (%s)\n", limit, stage_text().c_str());
                     stall_report(stderr, pr.ticks.load() - ticks_at);
+                    strata::core::end_within(20);
                     strata::core::release_gpu_waits(stderr);
                     std::fflush(stderr);
                     std::abort();
