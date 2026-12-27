@@ -231,3 +231,34 @@ are the numbers above.
   - ablation on the new engine, `STRATA_Q4F_IQ3=0`: 449.4 / 401.6 / 353.7 (aggregate 401.6) against the default 400.1 -> the new single-launch kernel changes nothing measurable on this pack.
 - Honest reading: per-prompt decode moves +-20 % with draft acceptance, so only the aggregate is meaningful; the new engine is level with 029cfa4, not faster. No regression; issue #37's Windows slowdown still does not reproduce.
 - Also measured: nothing else. `--kv-grow` stays off (crashes at load in this merged build).
+
+## 13. 2026-12-27: long-context fill sweep (100K / 200K prompts, 256K / 512K tiers)
+
+Engine `gsq-v8-kq-f76a0980` (upstream f76a0980). Temperature 0; the prompt reads **103,061** tokens (100K) and **206,043** (200K); each row generates 128 tokens. Prefill is the full-read pass; the Python row is that request, the text row reuses the prefix (a 3K-11K tail is re-read, the decode itself is clean). 512K rows were run after two discarded warm passes (the first sweep had a cold cache: hit rates 62-86 %).
+
+| model | tier | fill | prefill | decode Python | decode text | cache hit py/text |
+|---|---|---:|---:|---:|---:|---|
+| IQ3_XXS | 256K | 100K | 6453.6 | 206.6 | 175.7 | 99.1 / 98.2 % |
+| IQ3_XXS | 256K | 200K | 6285.0 | 220.1 | 156.8 | 99.7 / 99.5 % |
+| IQ3_XXS | 512K | 100K | 5827.3 | 71.4 | 65.4 | 87.5 / 89.0 % |
+| IQ3_XXS | 512K | 200K | 5689.1 | 130.1 | 123.1 | 95.1 / 96.0 % |
+| Q3_K | 256K | 100K | 5863.5 | 111.0 | 153.0 | 94.8 / 96.9 % |
+| Q3_K | 256K | 200K | 5692.4 | 143.9 | 129.4 | 98.2 / 98.2 % |
+| Q3_K | 512K | 100K | 5065.5 | 60.3 | 67.8 | 85.9 / 81.2 % |
+| Q3_K | 512K | 200K | 4941.0 | 100.7 | 90.7 | 88.9 / 95.3 % |
+| UD-Q4_K_XL | 256K | 100K | 4322.6 | 36.4 | 41.0 | 74.3 / 82.2 % |
+| UD-Q4_K_XL | 256K | 200K | 4271.6 | 81.8 | 79.2 | 88.2 / 90.3 % |
+| UD-Q4_K_XL | 512K | 100K | 3443.7 | 26.6 | 26.9 | 61.6 / 70.1 % |
+| UD-Q4_K_XL | 512K | 200K | 3431.8 | 48.7 | 41.2 | 75.9 / 77.8 % |
+| Agentic387-UD-Q5_K_XL | 256K | 100K | 4004.5 | 34.1 | 42.4 | 74.7 / 77.1 % |
+| Agentic387-UD-Q5_K_XL | 256K | 200K | 4008.3 | 75.4 | 67.5 | 87.5 / 87.3 % |
+| Agentic387-UD-Q5_K_XL | 512K | 100K | 3233.3 | 25.9 | 32.4 | 67.3 / 67.0 % |
+| Agentic387-UD-Q5_K_XL | 512K | 200K | 3215.7 | 40.6 | 37.2 | 76.2 / 70.4 % |
+
+- **Prefill depends on the tier, not on the fill**: 100K -> 200K stays within +-3 % in every tier; 256K -> 512K costs 9.7 % (IQ3_XXS), 13.6 % (Q3_K), 20.3 % (UD-Q4_K_XL), 19.2 % (Agentic387).
+- **Decode follows the expert-cache hit rate, not the context length**: at the 256K tier the 200K rows are often faster than the 100K ones (UD-Q4_K_XL 36 -> 82, Agentic387 34 -> 75) because the hit rate rises from 74 % to 88 %.
+- **The 512K tier halves decode for the small packs**: IQ3_XXS 207 -> 71 (100K) and 220 -> 130 (200K); Q3_K 111 -> 60 and 144 -> 101. The fixed K/V reserved for 512K squeezes the expert slots (hit 99 % -> 86-88 %); `--kv-grow` still crashes in this merged build.
+- **Python code decodes faster than prose on IQ3_XXS** (206 vs 176), the drafts accept better; Q3_K and the big packs are level within their +-20 % acceptance noise.
+- **Use the 256K tier for conversations up to 200K**; take 512K only when the context must exceed 256K.
+
+Raw output: `logs\_fill_sweep2.txt`, `logs\_fill_sweep_512k_warm.txt`. The 512K tier configs and launchers (`configs\strata-gsq-kq-f76-*-512k.json`, `run\gsq-v8-kq-f76a0980\run-GSQ-KQF76-*-512K.bat`) were added with this sweep (V8 512K params: workers 3, short-read 64, conversation cache 8192 MiB).
