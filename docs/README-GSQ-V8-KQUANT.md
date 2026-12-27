@@ -262,3 +262,32 @@ Engine `gsq-v8-kq-f76a0980` (upstream f76a0980). Temperature 0; the prompt reads
 - **Use the 256K tier for conversations up to 200K**; take 512K only when the context must exceed 256K.
 
 Raw output: `logs\_fill_sweep2.txt`, `logs\_fill_sweep_512k_warm.txt`. The 512K tier configs and launchers (`configs\strata-gsq-kq-f76-*-512k.json`, `run\gsq-v8-kq-f76a0980\run-GSQ-KQF76-*-512K.bat`) were added with this sweep (V8 512K params: workers 3, short-read 64, conversation cache 8192 MiB).
+
+## 14. UD-Q4_K_M: MTP vs DFlash2 at spec 2/4, against the v2.0.0 numbers (2026-12-27)
+
+Model files made on this machine: `trunk40.gguf` split from shard 1 with `tools/qwen4_split_gguf.py`; pack `F:\Strata-data\packs\pack-UD-Q4_K_M` with `tools/iq_pack.py --compat-bf16` (experts 20.15 GB: Q4_K/Q5_K x24, Q5_K/Q6_K x8, IQ3_XXS/Q5_K x8). The PLE table is the shared 8-bit one (`Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf`, `--ple-gguf`); MTP runtime `qwen4-rt-20261208`; profile `expert-profile-40x256.bin`.
+
+DFlash2 drafter: `_tools/dflash2_gguf_pack.py` turns `F:\AI\LLM\Qwen4-35B-A3B-UD-Q4_K_XL\dflash-Qwen4-35B-A3B-Q4_K_M.gguf` (llama.cpp `dflash` layout) into a DF2P v1 pack (`F:\Strata-data\dflash2\qwen4-q4km-gguf\qwen4-35b-a3b-dflash2-q4km.pack`, 514 MB; matrices dequantized and re-encoded Q8_0, codebooks BF16, taps 19,23,27,31,35). The existing radixark q8_0 pack gives the same acceptance, so the conversion is sound.
+
+How the server picks DFlash2: `app/strata_control/drafting.py` only lets Flash-Next-family models use DFlash2, and a hand-written `--draft dflash2` is rewritten back to MTP. A run config must say `"drafting": "dflash2"`, `"draft_model": "<pack>"` (or `"dflash2": {"pack","family":"qwen4","tap":"block-input"}`), `"draft_vocab": "...\draft_vocab_full.bin"` and `"user_args": ["--spec","N","--draft-conf","0.35"]`; the engine log then shows `strata dflash2: 106299-token draft head (220.6 MiB), drafter 762 MiB of VRAM`.
+
+Protocol: upstream context-sweep inputs (frozen Qwen4-v2 `code` / `english`, 4096 and 16384 tokens, r0/r1/r2, median), `/v1/chat/completions` streamed, greedy, seed 42, thinking off, `--prompt-cache 0 --conversation-cache-mib 0`, 256 output tokens, engine f76a0980, 32K fixed window (no `--kv-grow`). Script `logs\_q4km_bench.py`, configs `configs\bench-q4km-*.json`, raw JSON `logs\_q4km_*.json`.
+
+| variant | expert slots | 4K prefill | 4K decode code/english | 16K prefill | 16K decode code/english | draft accept |
+|---|---:|---:|---:|---:|---:|---:|
+| MTP spec 2 | 7,093 | 5,456 | 130.4 / 137.2 | 6,296 | 144.7 / 144.0 | 87/80 % |
+| MTP spec 4 | 7,081 | 5,239 | 166.8 / 152.2 | 6,389 | 182.1 / 161.7 | 79/66 % |
+| MTP spec 4, prefill 8192 | 6,609 | 4,795 | 153.1 / 143.7 | **6,792** | 168.8 / 155.5 | 76/63 % |
+| MTP spec 4, max residency (prefill 4096, reserve 1024, WDDM budget off) | 7,027 | 5,197 | 168.5 / 142.5 | 5,226 | **183.6** / 165.1 | 76/63 % |
+| DFlash2 spec 2 | 7,255 | 4,916 | 79.9 / 76.6 | 6,484 | 85.3 / 89.9 | 14/16 % |
+| DFlash2 spec 4 | 7,253 | 5,565 | 76.6 / 85.1 | 6,494 | 86.3 / 88.3 | 8/14 % |
+| DFlash2 spec 8 | 7,253 | 5,639 | 78.1 / 81.8 | 6,468 | 85.3 / 89.2 | 31/9 % |
+| DFlash2 spec 8, max residency | 7,926 | 6,534 | 83.7 / 86.4 | 6,500 | 90.4 / 91.1 | 9/8 % |
+| DFlash2 spec 8, `--expert-cache 10240` forced | 10,240 | 879 | 51.8 / 51.9 | 872 | 52.2 / 51.7 | 8/12 % |
+
+Upstream v2.0.0, 1 GPU UD-Q4_K_M (DFlash2 spec 8, conf 0.35, `--prefill 8192 --max-context 1048576 --kv-grow`): prefill 16K **7,149**; decode code 4K **349**, English 4K **243**.
+
+- **Prefill is reproduced**: 6,792 tok/s at 16K = 95 % of 7,149 (prefill 8192 chunk). A 4096-token chunk is slower (4.6-4.8k) and a 1024-token chunk collapses to 1.8k.
+- **Decode reaches about half**: best is MTP spec 4, code 182-184 / English 162-165 (52 % / 67 % of upstream). Under Windows WDDM the 24 GB card holds only about 7,000-7,900 of 10,240 experts (hit rate 97 %, about 10 CPU misses per token); forcing all 10,240 slots fits but leaves no room for the prompt path (prefill 875, decode 52). Upstream keeps all experts resident at short prompts on Linux with `--kv-grow`.
+- **DFlash2 is slower than MTP on this build**: acceptance 8-31 % against 66-87 % for MTP; decode 77-91. The radixark q8_0 pack behaves the same.
+- Practical choice for UD-Q4_K_M on Windows: **MTP spec 4**, prefill 6144 (balanced) or 8192 (faster prefill). Configs `configs\strata-gsq-kq-f76-ud-q4-k-m-{128k,256k}.json`, launchers `run\gsq-v8-kq-f76a0980\run-GSQ-KQF76-UD-Q4_K_M-{128K,256K}.bat`.

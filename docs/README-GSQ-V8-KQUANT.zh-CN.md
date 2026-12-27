@@ -258,3 +258,32 @@ python tools/shortbench.py configs/<q3k-128k>.json 1181
 - **200K 以内的对话用 256K 档**；只有上下文确实要超过 256K 时才用 512K 档。
 
 原始输出：`logs\_fill_sweep2.txt`、`logs\_fill_sweep_512k_warm.txt`。512K 档配置与启动器随本次测试新增（`configs\strata-gsq-kq-f76-*-512k.json`、`run\gsq-v8-kq-f76a0980\run-GSQ-KQF76-*-512K.bat`；V8 512K 参数：workers 3、short-read 64、conversation cache 8192 MiB）。
+
+## 14. UD-Q4_K_M：MTP 与 DFlash2 在 spec 2/4 下对比 v2.0.0 标称（2026-12-27）
+
+模型文件：用 `tools/qwen4_split_gguf.py` 从分片 1 拆出 `trunk40.gguf`；`tools/iq_pack.py --compat-bf16` 生成 `F:\Strata-data\packs\pack-UD-Q4_K_M`（专家 20.15 GB：Q4_K/Q5_K ×24、Q5_K/Q6_K ×8、IQ3_XXS/Q5_K ×8）。PLE 复用通用 8-bit 词表（`Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf`）；MTP 运行时 `qwen4-rt-20261208`；profile `expert-profile-40x256.bin`。
+
+DFlash2 草稿：`_tools\dflash2_gguf_pack.py` 把 `F:\AI\LLM\Qwen4-35B-A3B-UD-Q4_K_XL\dflash-Qwen4-35B-A3B-Q4_K_M.gguf`（llama.cpp `dflash` 布局）转成 DF2P v1 pack（`F:\Strata-data\dflash2\qwen4-q4km-gguf\qwen4-35b-a3b-dflash2-q4km.pack`，514 MB；矩阵反量化后重编码 Q8_0、codebook 转 BF16、taps 19,23,27,31,35）。既有 radixark q8_0 pack 接受率相同，转换无误。
+
+服务端选 DFlash2 的方式：`app\strata_control\drafting.py` 默认只让 Flash-Next 家族用 DFlash2，手写 `--draft dflash2` 会被改写回 MTP。配置必须写 `"drafting": "dflash2"`、`"draft_model": "<pack>"`（或 `"dflash2": {"pack","family":"qwen4","tap":"block-input"}`）、`"draft_vocab": "...\draft_vocab_full.bin"`、`"user_args": ["--spec","N","--draft-conf","0.35"]`，引擎日志出现 `strata dflash2: 106299-token draft head (220.6 MiB), drafter 762 MiB of VRAM` 才算生效。
+
+协议：上游 context-sweep 冻结提示词（Qwen4-v2 `code`/`english`，4096 与 16384 token，r0/r1/r2 取中位），`/v1/chat/completions` 流式、greedy、seed 42、关闭思考、`--prompt-cache 0 --conversation-cache-mib 0`、输出 256 token；引擎 f76a0980；固定 32K 窗口（不用 `--kv-grow`）。脚本 `logs\_q4km_bench.py`，配置 `configs\bench-q4km-*.json`，原始结果 `logs\_q4km_*.json`。
+
+| 变体 | 专家槽位 | 4K prefill | 4K 解码 code/english | 16K prefill | 16K 解码 code/english | 草稿接受 |
+|---|---:|---:|---:|---:|---:|---:|
+| MTP spec 2 | 7,093 | 5,456 | 130.4 / 137.2 | 6,296 | 144.7 / 144.0 | 87/80 % |
+| MTP spec 4 | 7,081 | 5,239 | 166.8 / 152.2 | 6,389 | 182.1 / 161.7 | 79/66 % |
+| MTP spec 4，prefill 8192 | 6,609 | 4,795 | 153.1 / 143.7 | **6,792** | 168.8 / 155.5 | 76/63 % |
+| MTP spec 4，最大驻留（prefill 4096、reserve 1024、关 WDDM 预算） | 7,027 | 5,197 | 168.5 / 142.5 | 5,226 | **183.6** / 165.1 | 76/63 % |
+| DFlash2 spec 2 | 7,255 | 4,916 | 79.9 / 76.6 | 6,484 | 85.3 / 89.9 | 14/16 % |
+| DFlash2 spec 4 | 7,253 | 5,565 | 76.6 / 85.1 | 6,494 | 86.3 / 88.3 | 8/14 % |
+| DFlash2 spec 8 | 7,253 | 5,639 | 78.1 / 81.8 | 6,468 | 85.3 / 89.2 | 31/9 % |
+| DFlash2 spec 8，最大驻留 | 7,926 | 6,534 | 83.7 / 86.4 | 6,500 | 90.4 / 91.1 | 9/8 % |
+| DFlash2 spec 8，`--expert-cache 10240` 强全驻留 | 10,240 | 879 | 51.8 / 51.9 | 872 | 52.2 / 51.7 | 8/12 % |
+
+上游 v2.0.0 单卡 UD-Q4_K_M（DFlash2 spec 8、conf 0.35、`--prefill 8192 --max-context 1048576 --kv-grow`）：16K prefill **7,149**；4K 解码 code **349**、English **243**。
+
+- **Prefill 复现到 95%**：16K 6,792 tok/s（prefill 块 8192）；4096 块只有 4.6–4.8k，1024 块崩到 1.8k。
+- **Decode 只到约一半**：最好的是 MTP spec 4，code 182–184、English 162–165（上游的 52% / 67%）。原因是 Windows WDDM 下 24 GB 卡只能驻留约 7,000–7,900 / 10,240 个专家（命中率 97%，每 token 仍约 10 次 CPU miss）；强开 `--expert-cache 10240` 虽能全驻留，但没有空间留给 prompt 路径（prefill 875、decode 52）。上游在 Linux 用 `--kv-grow` 短提示时全部专家驻留。
+- **DFlash2 在本引擎/Windows 上不如 MTP**：接受率 8–31%（MTP 66–87%），解码 77–91；换用原 radixark q8_0 pack 结果相同。
+- Windows 上 UD-Q4_K_M 的实用选择：**MTP spec 4**，prefill 6144（均衡）或 8192（prefill 更快）。配置 `configs\strata-gsq-kq-f76-ud-q4-k-m-{128k,256k}.json`，启动器 `run\gsq-v8-kq-f76a0980\run-GSQ-KQF76-UD-Q4_K_M-{128K,256K}.bat`。
