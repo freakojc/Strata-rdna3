@@ -196,6 +196,11 @@ void fail(const char* what, hipError_t e) {
     if (n++ < 8) std::fprintf(stderr, "strata: HIP virtual memory: %s failed: %s\n", what, hipGetErrorString(e));
     (void) hipGetLastError();
 }
+// [win71] STRATA_HIP_VMM_TRACE=1: one line per VMM call (bring-up on a runtime whose VMM path is new)
+bool vmmdbg() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_HIP_VMM_TRACE"); return e != nullptr && e[0] == '1'; }();
+    return on;
+}
 hipMemAllocationProp alloc_prop(int dev) {
     hipMemAllocationProp p{};
     p.type = hipMemAllocationTypePinned;
@@ -211,10 +216,15 @@ const Api& api() {
         const char* off = std::getenv("STRATA_HIP_VMM");
         if (off != nullptr && off[0] == '0') return;
 #if defined(_WIN32)
-        // [win] the Windows HIP runtime reports hipDeviceAttributeVirtualMemoryManagementSupported and then faults inside
+        // [win] the ROCm 10.2 Windows runtime reports hipDeviceAttributeVirtualMemoryManagementSupported and then faults inside
         // amdhip64 (0xC0000005) at the first hipMemAddressReserve / hipMemCreate - before any error can be returned, so the
-        // engine cannot fall back.  The elastic K/V stays off there (--kv-grow prints why); STRATA_HIP_VMM=1 forces the
-        // attempt for a runtime that fixes it.
+        // engine cannot fall back.  [win71] the ROCm 7.x runtimes (7.1 SDK: 70151803; the driver's 7.12: 71260602) do have a
+        // working hipMemCreate / hipMemMap / hipMemSetAccess (probed 2026-12-27), so VMM is on by default for a 7.x runtime and
+        // stays off for any other.  STRATA_HIP_VMM=1 forces it, =0 turns it off.
+        // [win71] built with the system ROCm 7.1 SDK the runtime does have working hipMemCreate / hipMemMap (probe 2026-12-27),
+        // but --kv-grow still does not come up: hipMemAddressReserve faults at 64 GiB or more (arena capped at 63 GiB in
+        // generate.cpp), hipMemSetAccess accepts only one mapped chunk per call (per chunk on Windows below), and the expert
+        // cache's slot verify then differs from the arena.  VMM stays opt-in: STRATA_HIP_VMM=1 attempts it.
         if (off == nullptr || off[0] != '1') return;
 #endif
         if (hipGetDevice(&a.dev) != hipSuccess) { (void) hipGetLastError(); return; }
@@ -236,6 +246,7 @@ const Api& api() {
         if (hipGetDeviceCount(&a.n_dev) != hipSuccess || a.n_dev < 1) { (void) hipGetLastError(); a.n_dev = 1; }
 #endif
         a.ok = true;
+        if (vmmdbg()) std::fprintf(stderr, "strata vmm trace: api ok, device %d, granularity %llu bytes\n", a.dev, (unsigned long long) a.gran);
     });
     return a;
 }
@@ -285,7 +296,9 @@ VmmChunk vmm_chunk_new() {
     const hipMemAllocationProp prop = alloc_prop(a.dev);
 #endif
     hipMemGenericAllocationHandle_t h = nullptr;
+    if (vmmdbg()) std::fprintf(stderr, "strata vmm trace: hipMemCreate(%llu bytes, dev %d) ...\n", (unsigned long long) a.gran, prop.location.id);
     if (const hipError_t e = hipMemCreate(&h, (size_t) a.gran, &prop, 0); e != hipSuccess) { fail("hipMemCreate", e); return 0; }
+    if (vmmdbg()) std::fprintf(stderr, "strata vmm trace:   handle %p\n", (void*) (uintptr_t) h);
     return (VmmChunk) (uintptr_t) h;
 }
 
@@ -319,7 +332,9 @@ bool vmm_reserve_arena(uint64_t bytes) {
     if (!a.ok || v.base != 0 || bytes == 0) return v.base != 0;
     const uint64_t n = (bytes + a.gran - 1) / a.gran * a.gran;
     void* p = nullptr;
+    if (vmmdbg()) std::fprintf(stderr, "strata vmm trace: arena hipMemAddressReserve(%llu bytes) ...\n", (unsigned long long) n);
     if (hipMemAddressReserve(&p, (size_t) n, 0, nullptr, 0) != hipSuccess || p == nullptr) { (void) hipGetLastError(); return false; }
+    if (vmmdbg()) std::fprintf(stderr, "strata vmm trace:   arena base %p\n", p);
     v.base = (uint64_t) (uintptr_t) p;
     v.book.reset(n);
     return true;
@@ -491,7 +506,9 @@ bool VmmRange::reserve(uint64_t bytes) {
     }
     if (p == nullptr)
 #endif
+    if (vmmdbg()) std::fprintf(stderr, "strata vmm trace: VmmRange reserve %llu chunks (%llu bytes) ...\n", (unsigned long long) n, (unsigned long long) (n * a.gran));
     if (const hipError_t e = hipMemAddressReserve(&p, (size_t) (n * a.gran), 0, nullptr, 0); e != hipSuccess) { fail("hipMemAddressReserve", e); return false; }
+    if (vmmdbg()) std::fprintf(stderr, "strata vmm trace:   range base %p\n", p);
     base_ = (unsigned long long) (uintptr_t) p;
     h_.assign((size_t) n, 0);
 #if STRATA_VMM_PER_DEVICE
@@ -540,6 +557,8 @@ int64_t VmmRange::mapped_count() const {
 
 bool VmmRange::map_one(int64_t i, VmmChunk h) {
     const Api& a = api();
+    if (vmmdbg()) std::fprintf(stderr, "strata vmm trace: hipMemMap(chunk %lld, addr %p, handle %p) ...\n", (long long) i,
+                              (void*) (uintptr_t) (base_ + (uint64_t) i * a.gran), (void*) (uintptr_t) h);
     if (const hipError_t e = hipMemMap((void*) (uintptr_t) (base_ + (uint64_t) i * a.gran), (size_t) a.gran, 0,
                                       (hipMemGenericAllocationHandle_t) (uintptr_t) h, 0);
         e != hipSuccess) {
@@ -577,15 +596,27 @@ bool VmmRange::set_access(int64_t lo, int64_t hi) {
         ++nd;
         on |= (uint8_t) (1u << d);
     }
-    const hipError_t e = hipMemSetAccess((void*) (uintptr_t) (base_ + (uint64_t) lo * a.gran), (size_t) ((uint64_t) (hi - lo) * a.gran),
-                                         dl, (size_t) nd);
+    const hipMemAccessDesc* dptr = dl;
+    const size_t dnum = (size_t) nd;
 #else
     hipMemAccessDesc d{};
     d.location.type = hipMemLocationTypeDevice;
     d.location.id = a.dev;
     d.flags = hipMemAccessFlagsProtReadWrite;
-    const hipError_t e = hipMemSetAccess((void*) (uintptr_t) (base_ + (uint64_t) lo * a.gran), (size_t) ((uint64_t) (hi - lo) * a.gran),
-                                         &d, 1);
+    const hipMemAccessDesc* dptr = &d;
+    const size_t dnum = 1;
+#endif
+    hipError_t e = hipSuccess;
+#if defined(_WIN32)
+    // [win71] the ROCm 7.x Windows runtimes accept hipMemSetAccess only over ONE mapped allocation handle: a range that spans
+    // several 2 MiB chunks returns hipErrorInvalidValue (8 x 2 MiB mapped: the whole 16 MiB range fails, one chunk works).
+    // Give the access one chunk at a time; the device-side view is the same.
+    for (int64_t c = lo; c < hi; ++c) {
+        e = hipMemSetAccess((void*) (uintptr_t) (base_ + (uint64_t) c * a.gran), (size_t) a.gran, dptr, dnum);
+        if (e != hipSuccess) break;
+    }
+#else
+    e = hipMemSetAccess((void*) (uintptr_t) (base_ + (uint64_t) lo * a.gran), (size_t) ((uint64_t) (hi - lo) * a.gran), dptr, dnum);
 #endif
     const bool ok = e == hipSuccess;
     if (!ok) fail("hipMemSetAccess", e);

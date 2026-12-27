@@ -4224,9 +4224,19 @@ int main(int argc, char** argv) {
     {   // [claude] q4ctx: the elastic K/V's addresses, reserved before the first host-to-device copy (vmm.hpp vmm_reserve_arena)
         const char* ev = std::getenv("STRATA_KV_GROW");
         const bool grow_asked = ev != nullptr && ev[0] != '\0' ? ev[0] != '0' : o.kv_grow;
-        if (grow_asked && strata::core::vmm_available() && !strata::core::vmm_reserve_arena(512ull << 30))
-            std::fprintf(stderr, "strata generate: the elastic K/V's address arena could not be reserved (each range reserves "
-                                 "its own)\n");
+        if (grow_asked && strata::core::vmm_available()) {
+            uint64_t arena_bytes = 512ull << 30;
+#if defined(_WIN32)
+            // [win71] the Windows HIP runtimes fault (0xC0000005) inside hipMemAddressReserve for reservations of 64 GiB or more
+            // (ROCm 7.1 SDK: 63 GiB works, 64 GiB faults; the driver's 7.12 runtime: 64 GiB works, 256 GiB faults).  512 GiB is
+            // what the other platforms use.  Windows gets 63 GiB (STRATA_KV_ARENA_GIB overrides; it is virtual address space only).
+            arena_bytes = 63ull << 30;
+#endif
+            if (const char* e = std::getenv("STRATA_KV_ARENA_GIB"); e != nullptr && std::atoll(e) > 0) arena_bytes = (uint64_t) std::atoll(e) << 30;
+            if (!strata::core::vmm_reserve_arena(arena_bytes))
+                std::fprintf(stderr, "strata generate: the elastic K/V's address arena could not be reserved (each range reserves "
+                                     "its own)\n");
+        }
     }
 #endif
     const bool pcie_given = o.pcie_frac >= 0.0;
