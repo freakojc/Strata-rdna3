@@ -208,3 +208,22 @@ python tools/shortbench.py configs/<q3k-128k>.json 1181
 - 结论：新引擎无回退、略优于旧；issue #37 提到的 Windows decode 变慢在本机旧→新对照里没有复现（我们额外做了 issue #44 的 Win32 mmap 与 `pin_budget/arena_shm` 等价修复）。
 - 冒烟：Q3_K 128K READY 16 s，正确输出 `mul` 代码（38 token、100.3 tok/s、drafts 30/34）；Agentic387-UD-Q5_K_XL 128K READY 18 s，正确输出 `mul` 代码（43 token，冷态 18 tok/s，该模型专家 22.9 GB 只有部分驻留）。
 - Q3_K 融合 prefill 在新引擎上仍然生效：同一条 42,106-token 提示，`STRATA_PF_Q3K_PAIR=1` **5417.3 tok/s** vs `=0` **4437.5 tok/s**（+22%），日志出现 `strata: GSQ Q3_K FP16 pair active (11/11)`；关掉时该行不出现、走通用路径。
+
+## 12. 2026-12-27：上游 f76a0980（v2.0.0）在 Windows 上的构建与调优
+
+- 上游 `029cfa4..f76a0980` 共 28 个一级提交（区间内 5033 个提交来自 PR #9 的历史合并），真正的代码增量是 9 个源文件、+842 行，合并为 `4aeee6f0`。
+- 两处冲突：`src/kernels/cpu/q8_gpu_order.cpp` 保留本分支的 Win32 `MapViewOfFile` 表映射（上游 #44 的修法在 Windows 上只是 “not on Windows” 占位）；`src/program/generate.cpp` 采用上游“单用户也开 `STRATA_GR_HALF=1`”的新默认，但走我们的 `strata_setenv` 包装。
+- 本轮带进来的内容与对本机的意义：
+  - `46246a13` + `028afa29`（IQ3-Iter 3/4）：IQ3/IQ2/IQ1_M/IQ4_XS-down 专家的持久单发射 `q4f_iq_kernel`，自适应 RG（T=1..7 用 2，T=8 用 4），默认 `STRATA_Q4F_IQ3=1`；Windows 无需改动即可编译。
+  - `c4a587a2`：IQ3/IQ2 专家内核在任意列数下求和一致；单用户默认把 mixer 读成两个半网格（`STRATA_GR_HALF`）。
+  - `52c851e1`（#44）：Q8 CPU 行不再需要 POSIX 头；我们的 Win32 映射比它更完整。
+  - `e2edf815` 专家档案流水线加载、`4858d5c5` 分配前启用 peer access、`bbdaae16`/`6bbdd5e6`（卡挂起后 20 s 内退出、SDMA 5 s 放弃）、`d07e6c92`/`8763d237` 单卡 `--batch` 槽位修复、`c34fed1b` 批量档案填充、`6d473f91` 新版 Web 页面。
+  - 仍为 Linux 专属：`own_dispatch*`/`launch_list`（ROCr AQL 直发）、`kfdq`（KFD ioctl）、mlock2/NUMA 守护。
+- 新引擎：`engines\gsq-v8-kq-f76a0980`（`strata.exe` 68,672,000 B，`strata 0.1.49.1`，构建 0 error）。配置 `configs\strata-gsq-kq-f76-{iq3xxs,q3k,agentic387,ud-q4-k-xl}-{128k,256k}.json`（8 份，V8 30 项 env，`--expert-cache 0 --mmap-experts`，spec 6 + MTP 1207，不含 `--kv-grow`）；启动器 `run\gsq-v8-kq-f76a0980\run-GSQ-KQF76-*.bat`（8 个）。旧引擎 `gsq-v8-kq-029cfa4`、`73d9031` 及各自配置保留可回退。
+- A/B（同一台 RX 7900 XTX，同配置同 env，temperature 0，各两轮；旧=`gsq-v8-kq-029cfa4`，新=`gsq-v8-kq-f76a0980`）：
+  - IQ3_XXS 128K 短代码三条（各 192 token）：新 474.0 / 323.4 / 402.8、470.2 / 320.2 / 400.1；旧 441.1 / 392.1 / 349.0、445.2 / 388.8 / 348.3 → 聚合 400.1 / 396.8 对 394.1 / 394.1（约 +1 %）；
+  - IQ3_XXS 42,106-token 提示：预填充 6379.5 对 6404.2（持平），TTFT 6.6 s；
+  - Q3_K：短代码 275.3 / 269.7 对 264.7 / 274.1，42K 预填充持平；日志仍出现 `GSQ Q3_K FP16 pair active (11/11)`；
+  - 新引擎消融，`STRATA_Q4F_IQ3=0`：449.4 / 401.6 / 353.7（聚合 401.6）对默认 400.1 → 新的单发射内核在本包上没有可测差异。
+- 如实说明：单条请求的解码速度随草稿接受率上下浮动约 ±20 %，只有聚合值有意义；新引擎与 `029cfa4` 持平，并未更快。没有回退；issue #37 的 Windows 变慢在本机仍未复现。
+- 其他：`--kv-grow` 继续禁用（该合并版本加载即崩）。

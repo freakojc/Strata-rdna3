@@ -212,3 +212,22 @@ are the numbers above.
 - Conclusion: no regression; the new engine is slightly ahead. The Windows slowdown issue #37 did not reproduce in this old-vs-new comparison (this branch also carries the Win32 `mmap` replacement and the `pin_budget`/`arena_shm` equivalents).
 - Smoke: Q3_K 128K ready in 16 s, correct `mul` code (38 tokens, 100.3 tok/s, drafts 30/34); Agentic387-UD-Q5_K_XL 128K ready in 18 s, correct `mul` code (43 tokens, 18 tok/s cold - its experts are 22.9 GB, only part resident).
 - The Q3_K fused prefill still works on the new engine: on the same 42,106-token prompt `STRATA_PF_Q3K_PAIR=1` reads at **5417.3 tok/s** against **4437.5** with `=0` (+22%), and the log shows `strata: GSQ Q3_K FP16 pair active (11/11)`; with the switch off that line is absent and the generic path runs.
+
+## 12. 2026-12-27: upstream f76a0980 (v2.0.0) on Windows
+
+- Upstream `029cfa4..f76a0980`: 28 first-parent commits (the 5033 commits of the range are the PR #9 history); real code delta is 9 source files, +842 lines. Merged as `4aeee6f0`.
+- Two conflicts: `src/kernels/cpu/q8_gpu_order.cpp` keeps this branch's Win32 `MapViewOfFile` table mapping (upstream's #44 fix is a "not on Windows" stub); `src/program/generate.cpp` takes upstream's new default `STRATA_GR_HALF=1` for one user too, through our `strata_setenv` wrapper.
+- What came in, and what it means here:
+  - `46246a13` + `028afa29` (IQ3-Iter 3/4): persistent single-launch `q4f_iq_kernel` for IQ3/IQ2/IQ1_M/IQ4_XS-down experts, adaptive RG (2 for T 1..7, 4 for T 8), `STRATA_Q4F_IQ3=1` by default. Windows path compiles unchanged.
+  - `c4a587a2`: the IQ3/IQ2 expert kernel gives the same sums at every column count; one user reads the mixer as two half grids by default (`STRATA_GR_HALF`).
+  - `52c851e1` (#44): the Q8 CPU rows no longer need POSIX headers; our Win32 mapping supersedes it.
+  - `e2edf815` pipelined HIP expert-profile load, `4858d5c5` peer access before model allocations, `bbdaae16`/`6bbdd5e6` (engine gone in 20 s after a card hang, SDMA give-up after 5 s), `d07e6c92`/`8763d237` one-card `--batch` slot fixes, `c34fed1b` batched profile fill, `6d473f91` web page.
+  - Still Linux-only: `own_dispatch*`/`launch_list` (ROCr AQL), `kfdq` queue parking (KFD ioctls), mlock2/NUMA guards.
+- Engine: `engines\gsq-v8-kq-f76a0980` (`strata.exe` 68,672,000 B, `strata 0.1.49.1`, build 0 errors). Configs `configs\strata-gsq-kq-f76-{iq3xxs,q3k,agentic387,ud-q4-k-xl}-{128k,256k}.json`; launchers `run\gsq-v8-kq-f76a0980\run-GSQ-KQF76-*.bat`.
+- A/B, one RX 7900 XTX, same config/env, temperature 0, two rounds each, old `gsq-v8-kq-029cfa4` vs new `gsq-v8-kq-f76a0980`:
+  - IQ3_XXS 128K short code, three requests (192 tokens each): new 474.0 / 323.4 / 402.8 and 470.2 / 320.2 / 400.1 against old 441.1 / 392.1 / 349.0 and 445.2 / 388.8 / 348.3 -> aggregate 400.1 / 396.8 vs 394.1 / 394.1 (+1 %);
+  - IQ3_XXS 42,106-token prompt: prefill 6379.5 vs 6404.2 (level), TTFT 6.6 s;
+  - Q3_K: short code 275.3 / 269.7 vs 264.7 / 274.1, 42K prefill 6379/6404 (level); `GSQ Q3_K FP16 pair active (11/11)` still logs;
+  - ablation on the new engine, `STRATA_Q4F_IQ3=0`: 449.4 / 401.6 / 353.7 (aggregate 401.6) against the default 400.1 -> the new single-launch kernel changes nothing measurable on this pack.
+- Honest reading: per-prompt decode moves +-20 % with draft acceptance, so only the aggregate is meaningful; the new engine is level with 029cfa4, not faster. No regression; issue #37's Windows slowdown still does not reproduce.
+- Also measured: nothing else. `--kv-grow` stays off (crashes at load in this merged build).
